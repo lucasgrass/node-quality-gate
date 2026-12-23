@@ -5,9 +5,12 @@
 
 A quality gate for Node repositories that works like a **ratchet**: every pull
 request is compared with a committed baseline and fails only when something
-gets worse. Coverage, coverage of the changed lines, lint quality rules,
-oversized files and duplicated code. No service to sign up for, no dependency
-to install: copy a folder and a workflow into your repository.
+gets worse. It is built for pull requests written by coding agents: besides
+coverage, complexity and file size, it looks for the ways to turn a check
+green without solving the problem, such as silencing a rule, loosening a
+limit, skipping a test or escaping the type checker. No service to sign up
+for, no dependency to install, no AI: copy a folder and a workflow into your
+repository.
 
 Works with **npm, pnpm, Yarn and Bun**, with **Jest, Vitest, c8, `node --test`
 and `bun test`**, on **Node 22.18+** (TypeScript, run natively, zero
@@ -15,47 +18,45 @@ dependencies).
 
 ## What a pull request sees
 
-> ## Quality gate ❌ 7 regressions
+> ## Quality gate ❌ 2 regressions
 >
-> Baseline: quality-gate.baseline.json (last changed in 8678bbd, 2026-10-03)
+> > ⚠️ **This pull request changes how it is checked.** Review these first:
+> >
+> > - `quality-gate.config.json`: eslint.qualityRules.complexity: 20 -> 40 (applies after the merge)
 >
-> ### Coverage
->
-> | Metric | Baseline | Current | Δ |
-> |---|---:|---:|---:|
-> | Lines | 9.09% | 3.64% | -5.45% |
-> | Functions | 25% | 16.67% | -8.33% |
-> | Branches | 0% | 0% | — |
->
-> Patch coverage: **3.64%** of 55 changed lines (minimum 80%, warning only).
->
-> ### Duplication
+> Judged with the config and baseline of the base branch (c05805c).
 >
 > | Metric | Baseline | Current | Δ |
 > |---|---:|---:|---:|
-> | Percentage | 0% | 54.79% | +54.79% |
-> | Fragments | 0 | 2 | +2 |
->
-> ### Violations
->
-> | Metric | Baseline | Current | Δ |
-> |---|---:|---:|---:|
-> | Quality rule violations | 3 | 12 | +9 |
+> | Lines coverage | 9.09% | 2.13% | -6.96% |
+> | Uncovered lines | 20 | 46 | +26 |
+> | `complexity` violations | 0 | 1 | +1 |
+> | `max-lines-per-function` violations | 0 | 0 | — |
+> | `max-params` violations | 1 | 1 | — |
 > | Oversized files | 0 | 0 | — |
+> | Duplicated fragments | 0 | 0 | — |
+>
+> Patch coverage: **0%** of 25 changed lines (minimum 80%, warning only).
+>
+> Changed lines no test runs:
+>
+> - `src/legacy.ts:38-62`
 >
 > ### Regressions
 >
-> - Lines coverage dropped from 9.09% to 3.64%
-> - Functions coverage dropped from 25% to 16.67%
-> - Duplication rose from 0% to 54.79%
-> - Duplicated fragments increased from 0 to 2
-> - Quality rule violations increased from 3 to 12
-> - max-depth violations increased in src/legacy.ts (2 -> 4)
-> - max-params violations increased in src/legacy.ts (1 -> 2)
+> - Lines coverage dropped from 9.09% to 2.13%, and lines no test runs went from 20 to 46. Test the uncovered lines of this change, or restore the tests it removed
+> - complexity (limit 20) violations went from 0 to 1: src/legacy.ts:37 (0 -> 1). Split the function or remove branches until every piece is within the limit
 >
 > ### Warnings
 >
-> - Patch coverage 3.64% is below the minimum of 80% (2 of 55 changed lines covered)
+> - Patch coverage 0% is below the minimum of 80% (0 of 25 changed lines covered). No test runs src/legacy.ts:38-62
+> - Tests skipped by this change: test/math.test.ts:5. Fix them, or say in the pull request why they can wait
+> - Existing tests lost lines: test/math.test.ts (1 line). They are evidence this change did not write; check they still demand what they did
+> - Type escapes (`any`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`) went from 0 to 1 in the changed files: src/legacy.ts:37. Write the real type, or `unknown` and narrow it
+
+In that pull request the new function carries an `eslint-disable` comment and
+the config raises the limit. Neither helped: the gate ignores the comment and
+judges with the config of the base branch.
 
 The same report goes to the job summary, to a sticky comment on the pull
 request (updated in place) and to an artifact, with annotations in the Actions
@@ -67,9 +68,8 @@ Fixed thresholds ("80% coverage or the build fails") cannot be adopted by a
 codebase that is at 7%, and once they are met nobody raises them. A ratchet
 starts from where you are and only moves in one direction. The baseline is a
 JSON file in your repository, so moving the bar, up or down, is a reviewable
-diff in a pull request. A pull request that lowers the bar is called out in
-its own report (or blocked, if you prefer), and deleting the file does not
-reset anything.
+diff in a pull request. A pull request that lowers the bar fails (or is only
+called out, if you prefer), and deleting the file does not reset anything.
 
 ## Why not just write the rules in AGENTS.md
 
@@ -91,12 +91,18 @@ Three consequences worth spelling out:
 - **It does not depend on the model.** A large model follows written rules
   most of the time; a smaller or cheaper one, or any model deep into a long
   task, drops them more often. A failing check does not vary with the model.
-- **It gives the agent something to act on.** `max-depth violations increased
-  in src/api.ts (2 -> 4)` is a precise, local task, the kind agents of any
-  size fix reliably. "Write clean code" is not.
-- **It cannot be talked around.** An agent can report that everything passes,
-  and it can rewrite the baseline; the gate measures for itself and reports a
-  loosened baseline in the same pull request.
+- **It gives the agent something to act on.** `complexity violations went from
+  0 to 1: src/api.ts:37` is a precise, local task, the kind agents of any size
+  fix reliably. "Write clean code" is not.
+- **It does not take the author's word, and it says when the rules move.** The
+  gate measures for itself, with the config and the baseline of the base
+  branch, so a pull request cannot raise its own limits, exclude its own files
+  or silence a rule with a comment. What it cannot do is defend itself from
+  the pull request's own code: CI runs the scripts and the workflow the pull
+  request brings, and a changed workflow can skip the gate. Those edits are
+  listed at the top of the report; what stops them is a person, through
+  `CODEOWNERS` on those files with a required review
+  ([how to set it up](docs/manual.md#protecting-the-gate-itself)).
 
 Use both. Keep the instructions file for what cannot be measured
 (architecture, naming, how the team works) and add one line that points at
@@ -126,7 +132,8 @@ and fix every regression it lists. Do not run `baseline --allow-regression`.
    ```
 
 4. Commit everything, including `quality-gate.baseline.json`, and open a pull
-   request. Make the "Quality gate" check required in your branch protection.
+   request. Make the "Quality gate" check required in your branch protection,
+   and give the workflow, the gate and its config an owner in `CODEOWNERS`.
 5. When a pull request improves a metric, run `baseline` again in that pull
    request. The bar moves up with the code.
 6. Later, `node scripts/quality-gate/cli.mts upgrade` replaces the scripts
@@ -137,41 +144,57 @@ details, legacy repositories, monorepos and troubleshooting.
 
 ## What it measures
 
-| Metric | Source | Fails when |
+| Check | Source | Default |
 |---|---|---|
-| Lines, functions and branches coverage | `coverage/lcov.info` | a value drops more than the tolerance (0.1 pt) |
-| Patch coverage of the changed lines | lcov + `git diff` against the base branch | below 80%, as a warning by default; skipped under 20 coverable lines, like SonarQube |
-| New files without tests | lcov + `git diff` | a source file the pull request creates has no line covered; a warning by default |
-| New dependencies | `package.json` against the base branch | the pull request adds a dependency; a warning by default, so the reviewer sees it |
-| Quality rule violations | ESLint with `complexity`, `max-depth`, `max-lines`, `max-lines-per-function`, `max-params`, `max-nested-callbacks` injected as warnings (ESLint's own defaults) | the total grows, or a file/rule pair grows |
-| Oversized files | over 400 lines or 40 KB | a new file crosses the limit, or an oversized file grows |
-| Duplication | built-in detector calibrated on SonarQube (10 lines / 100 tokens, strings anonymized, imports and comments ignored) | the percentage or the number of fragments grows |
+| Lines coverage | `coverage/lcov.info` | **blocks** when the percentage drops more than 0.1 point and more lines are uncovered than before |
+| Complexity | ESLint's `complexity` at 20, ignoring comments that switch it off | **blocks** when the total grows, or a file has more than it had |
+| Oversized files | over 400 lines or 40 KB | **blocks** when a file crosses the limit, or an oversized file grows |
+| Baseline | the one on the base branch | **blocks** when the pull request loosens or deletes it |
+| Focused tests | added `.only` | **blocks** |
+| `package-lock.json` | the lockfile on the base branch, offline | **blocks** when a package comes from a new host, or a download is not the package it is listed under |
+| Patch coverage of the changed lines | lcov + `git diff` | warns below 80%, naming the lines; skipped under 20 coverable lines, like SonarQube |
+| Skipped and rewritten tests | `git diff` | warns on an added `.skip`, and when an existing test file loses lines or is deleted |
+| Type escapes | `any`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` in the changed files | warns when there are more than before |
+| Function length and parameters | ESLint's `max-lines-per-function` at 50 and `max-params` at 3 | warns when they grow |
+| Duplicated code | built-in detector calibrated on SonarQube (10 lines / 100 tokens) | warns when the pull request adds a copy, naming both places |
+| New files without tests, new dependencies | lcov, `package.json` | warns |
 
-Every number is configurable in `quality-gate.config.json`; unknown keys are
+Every row but the first can be switched between warning and blocking in
+`quality-gate.config.json`, and so can every number. Unknown keys are
 rejected so a typo cannot silently disable a check.
+
+What it does not check, and says so in every report: whether the change does
+what was asked and nothing else, and whether it rebuilds something the
+repository already has. That is still the reviewer's job; the gate only makes
+sure the rest of the review is not spent on what a script can find.
 
 ## The pipeline
 
 ```
-install (frozen lockfile) ─► audit critical ─► audit high ─► lint ─► test:coverage ─► quality-gate check ─► PR comment ─► artifacts
-                             blocks            warns         blocks  lcov.info        the ratchet           + job summary
+install ─► audit critical ─► lint ─► tsc --noEmit ─► test:coverage ─► quality-gate check ─► artifacts ─► PR comment
+(frozen)   blocks            blocks  if tsconfig     lcov.info        ratchet + summary                 a job of its own
 ```
 
-One workflow file per package manager, about 100 lines each, linear and
+One workflow file per package manager, about 120 lines each, linear and
 readable. Actions are pinned to full commit SHAs (Dependabot keeps them
-current), permissions are the minimum, superseded runs are cancelled.
+current) and superseded runs are cancelled. The job that runs the pull
+request's code can only read the repository; the comment is posted by a
+second job that runs none of it.
 
 ## Design choices
 
-- **Nothing to install.** The gate is eleven small TypeScript files that Node
+- **Nothing to install.** The gate is fifteen small TypeScript files that Node
   22.18+ runs directly (Bun too). No build step, no runtime dependency.
 - **Reads standard reports.** lcov for coverage and ESLint's JSON for
   violations, so any test runner and any ESLint setup works.
 - **Calibrated on tools people trust.** Duplication parameters and the
   patch-coverage rules follow SonarQube; the per-file lint counts follow
   ESLint's bulk suppressions; the tolerance follows Codecov's `threshold`.
-- **Honest defaults.** Quality rules use ESLint's own default thresholds.
-  Patch coverage warns before it blocks.
+- **Honest defaults.** Quality rules use ESLint's own default thresholds. What
+  blocks by default is what is hard to argue with; signals that need judgement
+  warn.
+- **No model in the loop.** The same commit gets the same verdict every time,
+  at no cost per run and with nothing sent anywhere.
 - **Readable state.** JSON config and baseline, deterministic and sorted, so
   diffs are small and reviewable.
 
@@ -181,8 +204,12 @@ current), permissions are the minimum, superseded runs are cancelled.
 template/                 what you copy: workflows, scripts/quality-gate/, config
 docs/manual.md            the manual
 example/                  tiny Vitest + ESLint project used by the end-to-end test
-test/                     unit tests (node:test) and the end-to-end run
+test/                     unit tests (node:test), the bypass tests and the end-to-end run
 ```
+
+`test/bypass.test.mts` holds the attempts to pass without improving anything,
+each one as a pull request that has to fail or, in one case, be called out.
+Found another one? That file is the place to add it.
 
 The repository runs the gate on itself: `quality-gate.config.json` and
 `quality-gate.baseline.json` at the root are its own, checked by the CI on
