@@ -25,7 +25,8 @@ request:
    edit it, and the comment job is a security fix.
 2. Exclude `scripts/quality-gate` in `tsconfig.json`, unless its `include`
    leaves `scripts/` out: the new workflow runs `tsc`, and the gate is written
-   for its own compiler settings.
+   for its own compiler settings. If your lint rules use type information, add
+   the folder to ESLint's `ignores` too, or they fail to parse it.
 3. Look at your config. Everything in it keeps working, which means that a
    config copied from the 0.2 template keeps two old defaults until you edit
    it: `"loosening": "warn"`, and `max-depth`, `max-lines` and

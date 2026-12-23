@@ -6,6 +6,7 @@
  */
 import { posix, resolve } from 'node:path';
 import { textAfter, textBefore, type Change } from './diff.mts';
+import { excluder } from './lint.mts';
 import { code, isRecord, parseJson, shortList } from './util.mts';
 
 const LOCKFILE = /(^|\/)(package-lock|npm-shrinkwrap)\.json$/;
@@ -63,27 +64,31 @@ function entries(packages: Packages): Entry[] {
   });
 }
 
-function identity({ pkg, version, resolved }: Entry): string {
-  return `${pkg}@${version} ${resolved}`;
+function fingerprint({ name, link, integrity, pkg, version, resolved }: Entry): string {
+  return `${name} ${link} ${integrity} ${pkg}@${version} ${resolved}`;
 }
 
-function fingerprint(entry: Entry): string {
-  return `${entry.name} ${entry.link} ${entry.integrity} ${identity(entry)}`;
+/** What decides the contents of a package: on a registry the version does, whatever address it is read from. */
+function identity(entry: Entry): string {
+  const published = entry.resolved === '' || isOwnTarball(entry);
+  return `${entry.pkg}@${entry.version} ${published ? '' : entry.resolved}`;
 }
 
 /** Entries from a registry the package did not come from before; for a new package, one the lockfile did not use. */
 function newHosts(added: Entry[], previous: Entry[], { own }: Requests): string[] {
   const all = new Set<string>();
   const byName = new Map<string, Set<string>>();
-  for (const { name, resolved } of previous.filter(isOwnTarball)) {
+  const asked = ({ name, resolved }: Entry): boolean => own.get(name)?.some((request) => isPlace(request, resolved)) ?? false;
+  for (const { name, resolved } of previous.filter((entry) => isOwnTarball(entry) && !asked(entry))) {
     all.add(hostOf(resolved));
     byName.set(name, (byName.get(name) ?? new Set()).add(hostOf(resolved)));
   }
   if (all.size === 0) all.add(DEFAULT_HOST);
   const moved = new Map<string, Set<string>>();
-  for (const { name, resolved } of added) {
-    const host = hostOf(resolved);
-    if (host === '' || (byName.get(name) ?? all).has(host) || own.get(name)?.some((request) => isPlace(request, resolved))) continue;
+  for (const entry of added) {
+    const { name } = entry;
+    const host = hostOf(entry.resolved);
+    if (host === '' || (byName.get(name) ?? all).has(host) || asked(entry)) continue;
     moved.set(host, (moved.get(host) ?? new Set()).add(name));
   }
   return [...moved].map(([host, names]) => `packages now come from ${host}, which they did not before: ${shortList([...names].map(code))}. Confirm the registry is yours`);
@@ -107,17 +112,23 @@ function misplaced(added: Entry[], { own, others }: Requests, manifestIn: Manife
     const direct = own.get(name) ?? [];
     const requests = direct.length > 0 && !nested ? direct : [...direct, ...(others.get(name) ?? [])];
     const named = name === pkg || requests.some(({ spec }) => spec === `npm:${pkg}` || spec.startsWith(`npm:${pkg}@`));
-    const right = link ? isWorkspace(name, manifestIn(resolved), resolved) : named && (resolved === '' || isOwnTarball(entry));
+    const right = link ? isWorkspace(name, resolved, manifestIn) : named && (resolved === '' || isOwnTarball(entry));
     if (!right && !requests.some((request) => isPlace(request, resolved))) wrong.add(`${code(name)} <- ${resolved || `${pkg}@${version}`}`);
   }
   if (wrong.size === 0) return [];
   return [`the download is not the package it is listed under: ${shortList([...wrong])}. Delete these entries and run "npm install" to restore them`];
 }
 
-/** A link to a folder of the repository whose package.json has that name. */
-function isWorkspace(name: string, manifest: unknown, folder: string): boolean {
-  if (`${folder}/`.includes(FOLDER) || !isRecord(manifest)) return false;
-  return name === (manifest.name ?? posix.basename(folder));
+/** A link to a folder that the root's `workspaces` covers and whose package.json has that name. */
+function isWorkspace(name: string, folder: string, manifestIn: ManifestIn): boolean {
+  const [root, manifest] = [manifestIn(''), manifestIn(folder)];
+  if (`${folder}/`.includes(FOLDER) || !isRecord(manifest) || !isRecord(root)) return false;
+  const { workspaces } = root;
+  const listed: unknown = isRecord(workspaces) ? workspaces.packages : workspaces;
+  const patterns = (Array.isArray(listed) ? listed : []).map((pattern) => posix.normalize(String(pattern)).replace(/\/$/, ''));
+  // Globs the gate does not read, such as {a,b}, get the benefit of the doubt.
+  const covered = patterns.some((pattern) => /[{}[\]()!]/.test(pattern)) || excluder(patterns)(posix.normalize(folder));
+  return covered && name === (manifest.name ?? posix.basename(folder));
 }
 
 function hostOf(resolved: string): string {
@@ -149,7 +160,7 @@ function isOwnTarball({ pkg, version, resolved }: Entry): boolean {
 // --- Places a package.json can ask for ------------------------------------------
 
 const SHORTHANDS: Record<string, string> = { github: 'github.com', gitlab: 'gitlab.com', bitbucket: 'bitbucket.org', gist: 'gist.github.com', sourcehut: 'git.sr.ht' };
-const CODE_HOSTS = new Set([...Object.values(SHORTHANDS), 'www.github.com', 'codeload.github.com']);
+const CODE_HOSTS = new Set([...Object.values(SHORTHANDS), 'www.github.com', 'codeload.github.com', 'raw.githubusercontent.com']);
 const FILE = /^(file:|\.{0,2}\/|~\/)|^[^:]+\.(tgz|tar|tar\.gz)$/i;
 
 /** Whether the request is for this very place: a git repository, a URL or a file, and not a version. */
@@ -194,7 +205,10 @@ function readRequests(packages: Packages, previous: Entry[], manifestIn: Manifes
   for (const folder of new Set(['', ...Object.keys(packages)])) if (!folder.includes(FOLDER)) addAll(requests.own, manifestIn(folder), folder);
   const visit = (overrides: unknown): void => {
     for (const [key, value] of Object.entries(isRecord(overrides) ? overrides : {})) {
-      add(requests.own, key.replace(/(?<=.)@.*$/, ''), isRecord(value) ? value['.'] : value);
+      const spec = isRecord(value) ? value['.'] : value;
+      // "$name" is whatever the root asks for under that name.
+      const root = typeof spec === 'string' && spec.startsWith('$') ? (requests.own.get(spec.slice(1)) ?? []).filter(({ folder }) => folder === '') : [{ spec }];
+      for (const request of [...root]) add(requests.own, key.replace(/(?<=.)@.*$/, ''), request.spec);
       visit(value);
     }
   };

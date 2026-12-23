@@ -110,7 +110,7 @@ jobs:
             const path = 'artifact/reports/quality-gate.md';
             const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const missing = process.env.RESULT === 'success'
-              ? `## Quality gate ✅ passed\n\nIts report is not in the artifact: check the paths of the upload step in [the run](${run}).`
+              ? `## Quality gate ⚠️ no report\n\nThe job passed and left no report: the gate step did not run, or the upload step has the wrong paths. See [the run](${run}).`
               : `## Quality gate ❌ no report\n\nThe job ended with "${process.env.RESULT}" and left no report, most likely because a step before the gate failed. See [the run](${run}).`;
             let body = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : missing;
             const limit = 65000; // GitHub rejects comment bodies over 65536 characters

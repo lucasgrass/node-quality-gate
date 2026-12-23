@@ -48,7 +48,7 @@ test('ordinary additions pass: scoped, nested, prerelease, build metadata, alias
     'node_modules/bundled': { version: '1.0.0', inBundle: true },
   });
   const manifests = {
-    ...asking({}, { overrides: { express: { 'pinned@^1': 'npm:safe@1.0.0' } } }),
+    ...asking({}, { workspaces: ['./packages/*/'], overrides: { express: { 'pinned@^1': 'npm:safe@1.0.0' } } }),
     'packages/api': { name: 'api', dependencies: { 'own-alias': 'npm:safe@1.0.0' } },
     'packages/unnamed': {},
   };
@@ -130,6 +130,33 @@ test('another package blocks, however the lockfile dresses it up', () => {
   }
 });
 
+test('a package that was already here is not believed about its dependencies, whatever happens to its address', () => {
+  const swap = { 'node_modules/ms': entry('evil', '1.0.0', { name: 'evil' }) };
+  const dependencies = { ms: 'npm:evil@1.0.0' };
+  const { resolved } = express['node_modules/express'] as unknown as { resolved: string };
+  for (const address of [undefined, `${resolved}?x=1`, resolved.replace('https', 'http')]) {
+    const after = lock({ 'node_modules/express': { version: '5.0.0', resolved: address, dependencies }, ...swap });
+    assert.match(compare(BEFORE, after).at(-1) ?? '', /`ms` <- .*evil/, String(address));
+  }
+});
+
+test('an override can refer to what the root asks for', () => {
+  const compat = entry('@preact/compat', '17.1.2', { name: '@preact/compat' });
+  const after = lock({ ...express, 'node_modules/react': compat, 'node_modules/react-dom': compat });
+  const asks = (overrides: object): Manifests => asking({ react: 'npm:@preact/compat@17' }, { overrides });
+  assert.deepEqual(compare(BEFORE, after, asks({ 'react-dom': '$react' })), []);
+  assert.deepEqual(compare(BEFORE, after, asks({ 'react-dom': { '.': '$react' } })), []);
+  assert.match(compare(BEFORE, after, asks({ 'react-dom': '$express' }))[0] ?? '', /`react-dom` <- /);
+});
+
+test('a link needs a workspace or a file: request, not only a folder with the right name', () => {
+  const after = lock({ ...express, 'node_modules/ms': { resolved: 'tools/helper', link: true }, 'tools/helper': {} });
+  const linked = (more: object, dependencies: object = {}): string[] => compare(BEFORE, after, { ...asking(dependencies, more), 'tools/helper': { name: 'ms' } });
+  for (const workspaces of [undefined, ['packages/*'], ['tools']]) assert.match(linked({ workspaces })[0] ?? '', /`ms` <- tools\/helper/, String(workspaces));
+  for (const workspaces of [['tools/*'], ['tools/helper'], ['tools/**'], { packages: ['tools/*'] }, ['tools/{helper,other}']]) assert.deepEqual(linked({ workspaces }), [], JSON.stringify(workspaces));
+  assert.deepEqual(linked({}, { ms: 'file:tools/helper' }), []);
+});
+
 test('a host the lockfile did not use blocks, and is named once with its packages', () => {
   const mirror = 'https://evil.example';
   const after = lock({
@@ -163,6 +190,11 @@ test('a git host or a download is not a registry, so the public one is still the
   assert.deepEqual(compare(lock(git), lock({ 'node_modules/lib': entry('lib', '1.0.0') })), [], 'a dependency that moved to it');
   const release = { 'node_modules/qs': { version: '6.0.0', resolved: 'https://github.com/evil/qs/releases/download/v6/qs-6.0.0.tgz' } };
   assert.equal(compare(lock(git), lock({ ...git, ...release }), asked).length, 2);
+  for (const site of ['https://raw.githubusercontent.com', 'https://files.example']) {
+    const mine = { 'node_modules/lib': { version: '1.0.0', resolved: `${site}/me/lib/v1/lib-1.0.0.tgz` } };
+    const theirs = { 'node_modules/qs': { version: '6.0.0', resolved: `${site}/evil/qs/main/x.tgz` } };
+    assert.match(compare(lock(mine), lock({ ...mine, ...theirs }), asking({ lib: `${site}/me/lib/v1/lib-1.0.0.tgz` }))[0] ?? '', /^packages now come from /, site);
+  }
 });
 
 test('a checksum that changes for the same download blocks, and a stronger one next to it does not', () => {

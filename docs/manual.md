@@ -97,8 +97,10 @@ there is none, add:
 ```
 
 If your ESLint picks up `scripts/`, that is fine: the files are strict
-TypeScript with no `any`. The gate always excludes itself from its own
-measurements.
+TypeScript with no `any`. The exception is lint rules that use type
+information (`projectService`, `recommendedTypeChecked`): they cannot parse a
+file `tsconfig.json` leaves out, so add `scripts/quality-gate/` to ESLint's
+`ignores`. The gate always excludes itself from its own measurements.
 
 ### 2. Add the scripts the workflow calls
 
@@ -554,7 +556,7 @@ gate reads the entries the change adds or edits, offline, and reports:
 - **An entry that is not the package it is listed under:** a
   `node_modules/express` whose address is that of another package or another
   version, that is an alias nobody asked for, or that links to a folder which
-  is not that package.
+  is neither a workspace with that name nor a `file:` dependency.
 - **Another checksum for the same download.**
 
 What was asked for is read from the `package.json` files in the repository (the

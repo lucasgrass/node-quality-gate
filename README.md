@@ -126,7 +126,8 @@ and fix every regression it lists. Do not run `baseline --allow-regression`.
 3. Add `coverage/` and `reports/` to `.gitignore`, and
    `"exclude": ["node_modules", "scripts/quality-gate"]` to `tsconfig.json`
    unless its `include` leaves `scripts/` out: the gate is written for its own
-   compiler settings, and the workflow runs `tsc`.
+   compiler settings, and the workflow runs `tsc`. If your lint rules use type
+   information, add `scripts/quality-gate/` to ESLint's `ignores` as well.
 4. Check the environment and write the first baseline:
 
    ```sh
