@@ -20,9 +20,9 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { toBaseline } from './baseline.mts';
 import { BASELINE_PATH, CONFIG_PATH, REPORT_DIR, parseConfig, type Config } from './config.mts';
-import { baseRef, evaluate, readBaseline, type Evaluation } from './evaluate.mts';
-import { toBaseline } from './ratchet.mts';
+import { baseRef, evaluate, readBaseline } from './evaluate.mts';
 import { annotations, renderMarkdown, truncate } from './report.mts';
 import type { Report } from './types.mts';
 import { upgrade } from './upgrade.mts';
@@ -91,42 +91,16 @@ function print(text: string, code = 0): number {
 // --- Commands ----------------------------------------------------------------
 
 function check(flags: Flags, cwd: string): number {
-  const evaluation = evaluate(flags, cwd);
-  const report = toReport(evaluation);
-  const markdown = renderMarkdown(report, evaluation.config);
+  const { report: result, config, previous } = evaluate(flags, cwd);
+  const report: Report = { tool: TOOL, generatedAt: new Date().toISOString(), ...result };
+  const markdown = renderMarkdown(report, config);
   mkdirSync(resolve(cwd, REPORT_DIR), { recursive: true });
   writeFileSync(resolve(cwd, REPORT_DIR, 'quality-gate.json'), `${JSON.stringify(report, null, 2)}\n`);
   writeFileSync(resolve(cwd, REPORT_DIR, 'quality-gate.md'), markdown);
   console.log(markdown);
   publish(report, markdown);
-  if (!evaluation.previous) console.log(`No ${BASELINE_PATH} yet: nothing to compare. Run "baseline" and commit the file.`);
+  if (!previous) console.log(`No ${BASELINE_PATH} yet: nothing to compare. Run "baseline" and commit the file.`);
   return report.status === 'pass' ? 0 : 1;
-}
-
-function toReport({ findings, comparison, measured, changes, ...rest }: Evaluation): Report {
-  const texts = (mode: string): string[] => findings.filter((item) => item.mode === mode).map(({ text, fix }) => (fix === '' ? text : `${text}. ${fix}`));
-  const regressions = texts('block');
-  return {
-    tool: TOOL,
-    status: regressions.length === 0 ? 'pass' : 'fail',
-    generatedAt: new Date().toISOString(),
-    judgedBy: rest.judgedBy,
-    checkChanges: rest.checkChanges,
-    regressions,
-    warnings: texts('warn'),
-    improvements: comparison.improvements,
-    unlocked: rest.unlocked,
-    notes: rest.notes,
-    baseline: rest.baseline,
-    current: measured.metrics,
-    patchCoverage: changes.patch,
-    uncoveredLines: changes.uncoveredLines,
-    unmeasuredFiles: changes.unmeasured,
-    untestedFiles: changes.untested,
-    unlintedFiles: measured.unlinted,
-    newDependencies: changes.dependencies,
-    duplicatedBlocks: measured.blocks,
-  };
 }
 
 /** Refuses what would not pass `check` without an exception, and otherwise writes the numbers this change's config gives. */
@@ -139,9 +113,7 @@ function baseline(flags: Flags, cwd: string): number {
     return 1;
   }
   for (const item of comparison.improvements) console.log(`  + ${item}`);
-  // Without --allow-regression a lower coverage is inside the tolerance: keep the old value.
-  const tolerance = flags.allowRegression ? 0 : config.coverage.tolerance;
-  writeFileSync(resolve(cwd, BASELINE_PATH), `${JSON.stringify(toBaseline(proposed.metrics, TOOL, { previous, tolerance }), null, 2)}\n`);
+  writeFileSync(resolve(cwd, BASELINE_PATH), `${JSON.stringify(toBaseline(proposed, TOOL, previous, config.coverage.tolerance), null, 2)}\n`);
   console.log(`Baseline written to ${BASELINE_PATH}. Commit it with your change.`);
   return 0;
 }

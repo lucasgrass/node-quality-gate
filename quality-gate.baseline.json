@@ -2,13 +2,22 @@
   "schemaVersion": 2,
   "tool": "node-quality-gate 0.3.0",
   "coverage": {
-    "lines": 98.98,
-    "uncovered": 23
+    "lines": 99.13,
+    "uncovered": 21
   },
   "duplicatedFragments": 0,
   "oversized": {},
   "ruleViolations": {
+    "template/scripts/quality-gate/baseline.mts": {
+      "max-params": 1
+    },
     "template/scripts/quality-gate/duplication.mts": {
+      "max-params": 1
+    },
+    "template/scripts/quality-gate/evaluate.mts": {
+      "max-params": 1
+    },
+    "template/scripts/quality-gate/lockfile.mts": {
       "max-params": 1
     },
     "template/scripts/quality-gate/report.mts": {

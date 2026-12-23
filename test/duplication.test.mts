@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { detectDuplication, normalizeSource } from '../template/scripts/quality-gate/duplication.mts';
+import { detectDuplication, normalizeSource, stripSource } from '../template/scripts/quality-gate/duplication.mts';
 
 test('normalizeSource drops comments, blanks, imports and punctuation, and anonymizes strings', () => {
   const source = [
@@ -21,10 +21,22 @@ test('normalizeSource drops comments, blanks, imports and punctuation, and anony
       [3, 'const url = L;'],
       [5, 'const y = L;'],
       [7, 'const t = L'],
-      [8, 'L;'],
     ],
   );
   assert.equal(lines[0]?.tokens, 5);
+});
+
+test('stripSource tells a regular expression from a division and a tag, and keeps the line numbers', () => {
+  const strip = (source: string, literals?: 'keep'): string => stripSource(source, literals).join('\n');
+  for (const regex of ['/\\/*$/', '/`/g', "/['\"]/", '/[/*]/u', '/\\//']) {
+    for (const before of ['x.replace(', 'const r = ', 'return ', '', 'a && ', '() => ']) assert.equal(strip(`${before}${regex}; next()`), `${before}L; next()`, before + regex);
+  }
+  assert.equal(strip("a / 2; b = 'x/y'; (c) / d[0] / e; // 'f"), 'a / 2; b = L; (c) / d[0] / e;');
+  assert.equal(strip("<b>it</b> <i /> {'x'}\n/>\n{/* y */}"), '<b>it</b> <i /> {L}\n/>\n{ }');
+  assert.equal(strip('// one\rtwo();\n/* a\nb */ three();\n`c\nd`.four();'), 'two();\n\nthree();\nL\n.four();');
+  assert.equal(strip("'it\nnext(); /* open\nend"), 'L\nnext();\n');
+  assert.equal(strip("a('/* x */', `\n * y`); // z", 'keep'), "a('/* x */', `\n* y`);");
+  assert.equal(strip(`${'`'}${'x\n'.repeat(500_000)}${'`'}; end`).length, 500_006, 'a long template does not exhaust the stack');
 });
 
 test('normalizeSource collapses identical consecutive lines and ignores indentation', () => {

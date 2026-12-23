@@ -22,29 +22,51 @@ export type Repo = {
   gate: (...args: string[]) => Result;
   /** The same, from a folder inside the repository. */
   gateIn: (folder: string, ...args: string[]) => Result;
+  /** The way a pull request runs it: no `--base`, the target branch in GITHUB_BASE_REF. */
+  pullRequest: (target: string, ...args: string[]) => Result;
+  /** Merges the current branch, uncommitted changes included, and starts the next change from there. */
+  merge: () => void;
   report: () => Record<string, unknown>;
   dispose: () => void;
 };
 
-export function createRepo(): Repo {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'qg-repo-')));
-  // Inside a git hook these point at the repository being committed to, which is not this one.
+function isolatedEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, QG_ESLINT_COMMAND: `${process.execPath} ${ESLINT}` };
+  // Inside a git hook these point at the repository being committed to, which is not this one.
   for (const name of Object.keys(env)) if (/^(GIT|GITHUB|QG_INCLUDE)_/.test(name)) delete env[name];
+  return env;
+}
 
-  const git = (...args: string[]): string => {
-    const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false'];
+function gitIn(dir: string, env: NodeJS.ProcessEnv): Repo['git'] {
+  const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false'];
+  return (...args) => {
     const result = spawnSync('git', [...identity, ...args], { cwd: dir, encoding: 'utf8', env });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;
   };
+}
+
+export function createRepo(): Repo {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'qg-repo-')));
+  const env = isolatedEnv();
+  const git = gitIn(dir, env);
   git('init', '--quiet', '--initial-branch=main');
   assert.equal(git('rev-parse', '--show-toplevel').trim(), dir);
 
   const path = (file: string): string => join(dir, file);
-  const gateIn = (folder: string, ...args: string[]): Result => {
-    const result = spawnSync(process.execPath, [CLI, '--base', 'main', ...args], { cwd: path(folder), encoding: 'utf8', env });
+  const run = (args: string[], folder = '.', extra: NodeJS.ProcessEnv = {}): Result => {
+    const result = spawnSync(process.execPath, [CLI, ...args], { cwd: path(folder), encoding: 'utf8', env: { ...env, ...extra } });
     return { status: result.status, output: `${result.stdout}${result.stderr}` };
+  };
+  const gateIn = (folder: string, ...args: string[]): Result => run(['--base', 'main', ...args], folder);
+  const commit = (message: string): void => {
+    git('add', '--all');
+    git('commit', '--quiet', '--allow-empty', '--message', message);
+  };
+  const branch = (name: string): void => {
+    assert.equal(git('rev-parse', '--show-toplevel').trim(), dir); // what follows discards changes
+    git('switch', '--quiet', '--discard-changes', '--force-create', name, 'main');
+    git('clean', '--quiet', '--force', '-d');
   };
   return {
     dir,
@@ -55,17 +77,17 @@ export function createRepo(): Repo {
     },
     read: (file) => readFileSync(path(file), 'utf8'),
     remove: (file) => rmSync(path(file), { recursive: true }),
-    commit: (message) => {
-      git('add', '--all');
-      git('commit', '--quiet', '--message', message);
-    },
-    branch: (name) => {
-      assert.equal(git('rev-parse', '--show-toplevel').trim(), dir); // what follows discards changes
-      git('switch', '--quiet', '--discard-changes', '--force-create', name, 'main');
-      git('clean', '--quiet', '--force', '-d');
-    },
+    commit,
+    branch,
     gate: (...args) => gateIn('.', ...args),
     gateIn,
+    pullRequest: (target, ...args) => run(args, '.', { GITHUB_BASE_REF: target }),
+    merge: () => {
+      commit('change');
+      git('switch', '--quiet', '--detach');
+      git('branch', '--force', 'main', 'HEAD');
+      branch('change');
+    },
     report: () => JSON.parse(readFileSync(path('reports/quality-gate.json'), 'utf8')) as Record<string, unknown>,
     dispose: () => rmSync(dir, { recursive: true, force: true }),
   };

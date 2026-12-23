@@ -41,7 +41,7 @@ beforeEach(() => {
 test('the change that adds the gate is judged by its own config and baseline', () => {
   const first = repo.gate('check');
   assert.equal(first.status, 0, first.output);
-  assert.match(first.output, /Judged with the config and baseline of this change, because the base branch has none yet\./);
+  assert.match(first.output, /Judged with the config and baseline of this change, because the base branch has none here\./);
   assert.match(first.output, /No quality-gate\.baseline\.json yet: nothing to compare\./);
 
   repo.write(CONFIG, { eslint: { qualityRules: { complexity: 30 } } });
@@ -90,23 +90,50 @@ test('a loosened baseline is refused, then blocks, and warns only where the base
   onMain(() => repo.remove(CONFIG));
 });
 
-test('deleting covered code is not a regression', () => {
+test('deleting covered code is not a regression, and is recorded without asking for an exception', () => {
   repo.write('coverage/lcov.info', lcov({ 'src/a.js': { lines: 500, hit: 300 } }));
+  assert.equal(repo.gate('baseline').status, 0);
+  assert.deepEqual(readJson(BASELINE).coverage, { lines: 60, uncovered: 200 });
   const { status, output } = repo.gate('check');
   assert.equal(status, 0, output);
   assert.match(output, /\| Lines coverage \| 80% \| 60% \| -20% \|\n\| Uncovered lines \| 200 \| 200 \| — \|/);
+  assert.doesNotMatch(output, /changes how it is checked/);
 });
 
-test('a stricter config passes once the baseline is written with it', () => {
+test('a stricter config passes once the baseline is written with it, for files the change does not touch too', () => {
   repo.write(CONFIG, { eslint: { qualityRules: { complexity: 2 } } });
-  repo.write('src/a.js', tangled('two', 2));
+  onMain(() => repo.write('src/a.js', tangled('two', 2)));
+  repo.write(CONFIG, { eslint: { qualityRules: { complexity: 2 } } });
   const stale = repo.gate('check');
   assert.equal(stale.status, 1, stale.output);
-  assert.match(stale.output, /- quality-gate\.baseline\.json does not describe this change: complexity \(limit 2\) violations went from 1 to 2: src\/a\.js:1/);
+  assert.match(stale.output, /- `quality-gate\.baseline\.json` does not describe the code of this change \(complexity violations in `src\/a\.js`: 0 recorded, 1 in the code\)\. Run `baseline`/);
   assert.equal(repo.gate('baseline').status, 0);
   const { status, output } = repo.gate('check');
   assert.equal(status, 0, output);
-  assert.match(output, /eslint\.qualityRules\.complexity: 20 -> 2 \(applies after the merge\)/);
+  assert.match(output, /`eslint\.qualityRules\.complexity: 20 -> 2` \(applies after the merge\)/);
+  repo.git('restore', BASELINE);
+  onMain(() => repo.write('src/a.js', 'export const a = 1;\n'));
+});
+
+test('a pull request is compared with the branch it targets, and fails when that branch was not fetched', () => {
+  repo.write('src/a.js', tangled('worse', 25));
+  const missing = repo.pullRequest('main', 'check');
+  assert.equal(missing.status, 2, missing.output);
+  assert.match(missing.output, /no merge base with origin\/main: fetch it with its history/);
+  repo.git('update-ref', 'refs/remotes/origin/release', 'main');
+  const { status, output } = repo.pullRequest('release', 'check');
+  assert.equal(status, 1, output);
+  assert.match(output, /Judged with the config and baseline of the base branch \([0-9a-f]{7}\)[^]*- complexity \(limit 20\) violations went from 1 to 2: `src\/a\.js:1`/);
+  repo.git('update-ref', '-d', 'refs/remotes/origin/release');
+});
+
+test('the coverage report may move in the change that says where it is', () => {
+  repo.write(CONFIG, { coverage: { lcov: 'out/lcov.info' } });
+  repo.write('out/lcov.info', repo.read('coverage/lcov.info'));
+  repo.remove('coverage/lcov.info');
+  const { status, output } = repo.gate('check');
+  assert.equal(status, 0, output);
+  assert.match(output, /`coverage\.lcov: "coverage\/lcov\.info" -> "out\/lcov\.info"`/);
 });
 
 test('without the base branch: an error when it was asked for, a local run otherwise', () => {
@@ -168,7 +195,7 @@ test('a config without a baseline on the base branch, and rules there that canno
 test('hiding a file the baseline knows from ESLint is reported even when the file does not change', () => {
   repo.write('eslint.config.js', "export default [{ ignores: ['src/legacy.js'] }];\n");
   const { output } = repo.gate('check');
-  assert.match(output, /- 1 source file was not linted .*: src\/legacy\.js\./);
+  assert.match(output, /- 1 source file was not linted .*: `src\/legacy\.js`\./);
   assert.doesNotMatch(output, /violations decreased/);
 });
 
@@ -181,45 +208,57 @@ test('what the change adds is warned about, or blocks when the base branch says 
     cover(800, { 'src/idle.js': { lines: 1, hit: 0 } });
   };
   change();
-  const unseen = '1 changed file is missing from the coverage report, so the new lines were not measured: src/unseen.js';
-  const untested = '1 new file has no line covered by a test: src/idle.js';
-  const dependency = '1 new dependency in package.json: left-pad@^1.3.0 (dependencies). Confirm each one is needed and is the package you meant';
+  const unseen = '1 changed file is missing from the coverage report, so the new lines were not measured: `src/unseen.js`';
+  const untested = '1 new file has no line covered by a test: `src/idle.js`';
+  const dependency = '1 new dependency in `package.json`: `left-pad@^1.3.0` (dependencies). Confirm each one is needed and is the package you meant';
   const { status, output } = repo.gate('check');
   assert.equal(status, 1, output);
-  assert.match(output, /### Regressions\n\n- Focused tests, .*: src\/a\.test\.js:1\. Remove the `\.only`\n\n/);
-  for (const text of [unseen, untested, dependency, 'Tests skipped by this change: src/a.test.js:2.']) assert.ok(output.includes(`\n- ${text}`), output);
+  assert.match(output, /### Regressions\n\n- Focused tests, .*: `src\/a\.test\.js:1`\. Remove the `\.only`\n\n/);
+  for (const text of [unseen, untested, dependency, 'Tests skipped by this change: `src/a.test.js:2`.']) assert.ok(output.includes(`\n- ${text}`), output);
   assert.match(output, /Changed lines no test runs:\n\n- `src\/idle\.js:1`/);
   const report = repo.report();
   assert.deepEqual(report.untestedFiles, ['src/idle.js']);
-  assert.deepEqual(report.newDependencies, [{ name: 'left-pad', version: '^1.3.0', section: 'dependencies' }]);
+  assert.deepEqual(report.newDependencies, [{ name: 'left-pad', version: '^1.3.0', section: 'dependencies', was: null }]);
 
   const off = { enabled: false };
   onMain(() => repo.write(CONFIG, { untestedFiles: { mode: 'block' }, newDependencies: { mode: 'block', sections: ['devDependencies'] }, tests: off, patchCoverage: off }));
   change();
   const blocked = repo.gate('check');
   assert.equal(blocked.status, 1, blocked.output);
-  assert.ok(blocked.output.includes(`### Regressions\n\n- ${untested}\n- 1 new dependency in package.json: tsx@^4.0.0 (devDependencies).`), blocked.output);
+  assert.ok(blocked.output.includes(`### Regressions\n\n- ${untested}\n- 1 new dependency in \`package.json\`: \`tsx@^4.0.0\` (devDependencies).`), blocked.output);
   assert.doesNotMatch(blocked.output, /### Warnings|Patch coverage|Changed lines/);
   onMain(() => repo.remove(CONFIG));
 });
 
 test('low patch coverage names the lines, and a tampered lockfile blocks', () => {
-  const lock = (resolved: string): object => ({ lockfileVersion: 3, packages: { '': { dependencies: { ms: '^2.0.0' } }, 'node_modules/ms': { resolved } } });
-  onMain(() => repo.write('package-lock.json', lock('https://registry.npmjs.org/ms/-/ms-2.0.0.tgz')));
+  const lock = (resolved: string): object => ({ lockfileVersion: 3, packages: { 'node_modules/ms': { version: '2.0.0', resolved } } });
+  onMain(() => {
+    repo.write('package-lock.json', lock('https://registry.npmjs.org/ms/-/ms-2.0.0.tgz'));
+    repo.write(CONFIG, { exclude: ['fixtures/**'] });
+  });
+  repo.write('fixtures/package-lock.json', lock('https://registry.npmjs.org/evil/-/evil-2.0.0.tgz'));
   repo.write('package-lock.json', lock('https://registry.npmjs.org/evil/-/evil-2.0.0.tgz'));
   repo.write('src/new.js', Array.from({ length: 30 }, (_, index) => `export const v${index} = ${index};`).join('\n'));
   cover(800, { 'src/new.js': { lines: 30, hit: 20 } });
   const { status, output } = repo.gate('check');
   assert.equal(status, 1, output);
-  assert.match(output, /- package-lock\.json: the download is not the package it is listed under: ms <- https:\/\/registry\.npmjs\.org\/evil/);
-  assert.match(output, /- Patch coverage 66\.67% is below the minimum of 80% \(20 of 30 changed lines covered\)\. No test runs src\/new\.js:21-30/);
+  assert.match(output, /- `package-lock\.json`: the download is not the package it is listed under: `ms` <- https:\/\/registry\.npmjs\.org\/evil/);
+  assert.match(output, /- Patch coverage 66\.67% is below the minimum of 80% \(20 of 30 changed lines covered\)\. No test runs `src\/new\.js:21-30`/);
+  assert.doesNotMatch(output, /fixtures/);
+  onMain(() => repo.remove(CONFIG));
+});
+
+test('a package.json that only Bun can read is said not to have been compared', () => {
+  repo.git('mv', 'eslint.config.js', 'eslint.config.mjs');
+  repo.write('package.json', '{ "type": "module", /* a comment */ "dependencies": {} }');
+  assert.match(repo.gate('check').output, /- `package\.json` cannot be parsed, so its dependencies were not compared/);
 });
 
 test('type escapes warn', () => {
   repo.write('src/a.js', '// @ts-ignore\nexport const a = 1;\n');
   const { status, output } = repo.gate('check');
   assert.equal(status, 0, output);
-  assert.match(output, /- Type escapes \(.*\) went from 0 to 1 in the changed files: src\/a\.js:1\. Write the real type/);
+  assert.match(output, /- Type escapes \(.*\) went from 0 to 1 in the changed files: `src\/a\.js:1`\. Write the real type/);
 });
 
 test('in a package of a monorepo the root workflow still counts, and files elsewhere do not', () => {
@@ -234,10 +273,10 @@ test('in a package of a monorepo the root workflow still counts, and files elsew
   const { status, output } = repo.gateIn('packages/api', 'check');
   assert.equal(status, 1, output);
   assert.match(output, /> - `\.github\/workflows\/ci\.yml`/);
-  assert.match(output, /- complexity \(limit 20\) violations went from 0 to 1: src\/a\.js:1 \(0 -> 1\)/);
+  assert.match(output, /- complexity \(limit 20\) violations went from 0 to 1: `src\/a\.js:1` \(0 -> 1\)/);
 });
 
-test('upgrading from 0.2: the pull request passes, before and after rewriting the baseline', () => {
+test('upgrading from 0.2: the pull request asks for the baseline to be rewritten, and then passes', () => {
   const old = {
     schemaVersion: 1,
     tool: 'node-quality-gate 0.2.0',
@@ -253,16 +292,17 @@ test('upgrading from 0.2: the pull request passes, before and after rewriting th
   });
   repo.write('.github/workflows/gate.yml', 'on: push\n');
   const upgraded = repo.gate('check');
-  assert.equal(upgraded.status, 0, upgraded.output);
-  assert.match(upgraded.output, /### Notes\n\n- `duplication\.tolerance` in the config is ignored.*\n- `quality-gate\.baseline\.json` was written by an earlier version/);
-  assert.doesNotMatch(upgraded.output, /### (Regressions|Warnings)/);
+  assert.equal(upgraded.status, 1, upgraded.output);
+  assert.match(upgraded.output, /### Notes\n\n- `duplication\.tolerance` in the config is ignored/);
+  assert.match(upgraded.output, /### Regressions\n\n- `quality-gate\.baseline\.json` does not describe the code of this change \(it was written by an earlier version of the gate; complexity violations in `src\/legacy\.js`: 0 recorded, 1 in the code\)/);
+  assert.doesNotMatch(upgraded.output, /### Warnings/);
 
   repo.write(CONFIG, {});
   assert.equal(repo.gate('baseline').status, 0);
   assert.equal(readJson(BASELINE).schemaVersion, 2);
   const migrated = repo.gate('check');
   assert.equal(migrated.status, 0, migrated.output);
-  assert.match(migrated.output, /baseline\.loosening: "warn" -> "block" \(applies after the merge\)/);
+  assert.match(migrated.output, /`baseline\.loosening: "warn" -> "block"` \(applies after the merge\)/);
   assert.doesNotMatch(migrated.output, /### (Regressions|Notes)|accepts worse numbers/);
 
   repo.commit('upgrade');
@@ -271,6 +311,9 @@ test('upgrading from 0.2: the pull request passes, before and after rewriting th
   const merged = repo.gate('check');
   assert.equal(merged.status, 0, merged.output);
   assert.match(merged.output, /\| `complexity` violations \| 1 \| 1 \| — \|/);
+  repo.branch('change');
+  repo.write('src/legacy.js', `${repo.read('src/legacy.js')}// a note\n`);
+  assert.equal(repo.gate('check').status, 0, 'the next pull request may touch what a comment used to hide');
 });
 
 test('doctor names what is missing, and misuse is a usage error', () => {

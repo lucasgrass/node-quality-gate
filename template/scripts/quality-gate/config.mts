@@ -35,7 +35,11 @@ export const DEFAULT_CONFIG: Config = {
     only: 'block',
     skipped: 'warn',
     changed: 'warn',
-    files: ['**/*.test.*', '**/*.spec.*', '**/__tests__/**', '**/__snapshots__/**', '**/test/**', '**/tests/**'],
+    // The names Vitest, Jest, Cypress and `node --test` look for.
+    files: [
+      ...['**/*.test.*', '**/*.spec.*', '**/*.cy.*', '**/*-test.*', '**/*_test.*', '**/test-*.*', '**/test.*'],
+      ...['**/__tests__/**', '**/__snapshots__/**', '**/test/**', '**/tests/**'],
+    ],
   },
   typeEscapes: { enabled: true, mode: 'warn' },
   lockfile: { enabled: true, mode: 'block' },
@@ -65,7 +69,7 @@ export function parseConfig(text: string | null, label: string, notes: string[] 
   if (text !== null) {
     let raw: unknown;
     try {
-      raw = JSON.parse(text);
+      raw = JSON.parse(text.replace(/^\uFEFF/, ''));
     } catch (error) {
       throw new ConfigError(`${label} is not valid JSON: ${(error as Error).message}`);
     }

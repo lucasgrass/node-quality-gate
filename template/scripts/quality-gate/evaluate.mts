@@ -7,16 +7,17 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { measureChanges, type Changes } from './changes.mts';
+import { parseBaseline, reviewBaseline, type Review } from './baseline.mts';
+import { measureChanges } from './changes.mts';
 import { BASELINE_PATH, DEFAULT_CONFIG, REPORT_DIR, configDifferences, parseConfig, type Config } from './config.mts';
 import { coverageTotals, parseLcov, type FileCoverage } from './coverage.mts';
 import { readChange, textBefore, touchedFiles, type Change } from './diff.mts';
 import { detectDuplication } from './duplication.mts';
 import { controlChanges } from './integrity.mts';
 import { countViolations, excluder, oversizedFiles, readSources, runEslint } from './lint.mts';
-import { align, compare, excess, followRenames, freshCopies, parseBaseline, type Comparison, type Where } from './ratchet.mts';
-import type { Baseline, DuplicatedBlock, Finding, Metrics, Mode } from './types.mts';
-import { shortList, toRepoPath } from './util.mts';
+import { align, compare, freshCopies, type Comparison, type Where } from './ratchet.mts';
+import { SCHEMA_VERSION, type Baseline, type DuplicatedBlock, type Finding, type Metrics, type Mode, type Report } from './types.mts';
+import { code, shortList, toRepoPath } from './util.mts';
 
 /** `rewrite` is set by the `baseline` command: the file it is about to replace may be unreadable. */
 export type Flags = { config: string; base: string | undefined; rewrite?: boolean };
@@ -34,23 +35,13 @@ type Measurement = {
 };
 
 export type Evaluation = {
+  report: Omit<Report, 'tool' | 'generatedAt'>;
   /** The config the change was judged with. */
   config: Config;
-  judgedBy: string;
-  /** What the change was compared with, limited to the files it touches; null on a first run. */
-  baseline: Metrics | null;
-  /** The value `baseline` holds on to when coverage drops within the tolerance. */
-  previous: Baseline | null;
-  measured: Measurement;
-  /** The same code measured with the change's own config: what its baseline has to describe. */
-  proposed: Measurement;
   comparison: Comparison;
-  findings: Finding[];
-  changes: Changes;
-  checkChanges: string[];
-  /** The change improves something its baseline does not record. */
-  unlocked: boolean;
-  notes: string[];
+  /** What `baseline` writes: the code measured with the change's own config, and the value to hold when coverage drops within the tolerance. */
+  proposed: Metrics;
+  previous: Baseline | null;
 };
 
 export function evaluate(flags: Flags, cwd: string): Evaluation {
@@ -59,25 +50,29 @@ export function evaluate(flags: Flags, cwd: string): Evaluation {
   const other = measuringPart(config) === measuringPart(ownConfig) ? null : measure(ownConfig, change, cwd);
   const now = measure(config, change, cwd);
   const proposed = other ?? now;
-  const ratchet = compareBaselines(rules, now, proposed);
+  const { findings, loosened, comparison, ...ratchet } = compareBaselines(rules, now, proposed);
   const touched = touchedFiles(change);
   const unlinted = now.unlinted.filter((file) => touched.has(file) || base?.ruleViolations[file]);
-  const changes = measureChanges(change, { ...now, config, unlinted });
-  const listChanges = change && !rules.adopting;
-  return {
-    config,
+  const { findings: more, ...changes } = measureChanges(change, { ...now, config, unlinted });
+  const texts = (mode: Mode): string[] => [...findings, ...more].filter((item) => item.mode === mode).map(({ text, fix }) => (fix === '' ? text : `${text}. ${fix}`));
+  const regressions = texts('block');
+  const lowered = loosened ? [`${code(BASELINE_PATH)} ${committed ? 'accepts worse numbers than the one on the base branch' : '(deleted)'}`] : [];
+  const measured = base ? now : proposed;
+  const report: Evaluation['report'] = {
+    status: regressions.length === 0 ? 'pass' : 'fail',
     judgedBy: rules.judgedBy,
-    baseline: ratchet.baseline,
-    previous: base ?? committed,
-    measured: base ? now : proposed,
-    proposed,
-    comparison: ratchet.comparison,
-    findings: [...ratchet.findings, ...changes.findings],
-    changes,
-    checkChanges: listChanges ? [...rules.differences, ...ratchet.loosened, ...controlChanges(change, toRepoPath(gateFolder(), change.root))] : [],
-    unlocked: ratchet.unlocked,
+    checkChanges: change ? [...rules.differences, ...lowered, ...controlChanges(change, toRepoPath(gateFolder(), change.root), rules.adopting)] : [],
+    regressions,
+    warnings: texts('warn'),
+    improvements: comparison.improvements,
     notes: rules.notes,
+    current: measured.metrics,
+    unlintedFiles: measured.unlinted,
+    duplicatedBlocks: measured.blocks,
+    ...ratchet,
+    ...changes,
   };
+  return { report, config, comparison, proposed: proposed.metrics, previous: base ?? committed };
 }
 
 // --- Rules -------------------------------------------------------------------
@@ -90,7 +85,7 @@ type Rules = {
   base: Baseline | null;
   committed: Baseline | null;
   judgedBy: string;
-  /** The base branch has no gate yet: this is the change that adds it. */
+  /** The base branch has no gate in this folder: this is the change that adds it, or moves it here. */
   adopting: boolean;
   differences: string[];
   notes: string[];
@@ -100,9 +95,6 @@ function readRules(flags: Flags, cwd: string): Rules {
   const notes: string[] = [];
   const ownConfig = parseConfig(readIfPresent(resolve(cwd, flags.config)), flags.config, notes);
   const committed = readBaseline(cwd, flags.rewrite);
-  if (committed?.schemaVersion === 1) {
-    notes.push(`\`${BASELINE_PATH}\` was written by an earlier version: it has no count of uncovered lines, nor the violations a comment silenced. Run \`baseline\` and commit it.`);
-  }
   const change = findChange(flags, ownConfig, cwd);
   const own = { change, config: structuredClone(ownConfig), ownConfig, base: null, committed, adopting: false, differences: [], notes };
   if (!change) return { ...own, judgedBy: `the config and baseline in this working tree (${baseRef(flags, ownConfig)} was not found, so there is no base branch to compare with)` };
@@ -111,7 +103,7 @@ function readRules(flags: Flags, cwd: string): Rules {
   const baseConfig = textBefore(change, configPath);
   const baseBaseline = textBefore(change, `${change.prefix}${BASELINE_PATH}`);
   if (baseConfig === null && baseBaseline === null) {
-    return { ...own, adopting: true, judgedBy: 'the config and baseline of this change, because the base branch has none yet' };
+    return { ...own, adopting: true, judgedBy: 'the config and baseline of this change, because the base branch has none here' };
   }
   /** Only a base branch whose own gate is already broken gets here with something unreadable. */
   const orOwn = <T,>(read: () => T, fallback: T, what: string): T => {
@@ -125,7 +117,7 @@ function readRules(flags: Flags, cwd: string): Rules {
   // A base branch with a baseline and no config runs on the defaults, and a change that adds a config proposes one.
   const config = orOwn(() => parseConfig(baseConfig, configPath), structuredClone(ownConfig), 'config');
   const base = orOwn(() => (baseBaseline === null ? null : parseBaseline(baseBaseline, BASELINE_PATH)), null, 'baseline');
-  const differences = configDifferences(config, ownConfig).map((difference) => `\`${configPath}\`: ${difference} (applies after the merge)`);
+  const differences = configDifferences(config, ownConfig).map((difference) => `${code(configPath)}: ${code(difference)} (applies after the merge)`);
   // The report may move along with the test setup; where it is read from does not change what is asked of it.
   if (!existsSync(resolve(cwd, config.coverage.lcov))) config.coverage.lcov = ownConfig.coverage.lcov;
   const branch = `the base branch (${change.mergeBase.slice(0, 7)})`;
@@ -217,65 +209,54 @@ function known(baseline: Metrics, { unlinted }: Measurement): Metrics {
 
 // --- Baselines ---------------------------------------------------------------
 
-type Ratchet = {
-  baseline: Metrics | null;
-  comparison: Comparison;
-  findings: Finding[];
-  /** What to say about the baseline in "changes how it is checked". */
-  loosened: string[];
-  unlocked: boolean;
-};
-
-/** The code against the baseline of the base branch, and the baseline in the change against both. */
-function compareBaselines({ change, config, ownConfig, base, committed }: Rules, now: Measurement, proposed: Measurement): Ratchet {
-  // A first baseline, or one for a new config, has to describe the whole repository; otherwise only the files of the change.
-  const partial = base !== null && proposed === now;
-  const described = committed && known(partial ? align(committed, now.metrics, change) : followRenames(committed, change), proposed);
-  const own = described && compare(described, proposed.metrics, { config: ownConfig, where: proposed.where });
-  const unlocked = (own?.improvements.length ?? 0) > 0;
-  if (!base) {
-    const comparison = own ?? { findings: [], improvements: [] };
-    return { baseline: described, comparison, findings: comparison.findings, loosened: [], unlocked };
-  }
-  const judge = (baseline: Metrics): Comparison => compare(baseline, now.metrics, { config, where: now.where });
-  const baseline = known(align(base, now.metrics, change), now);
-  const comparison = judge(baseline);
-  if (!committed || !own) {
-    const text = `${BASELINE_PATH} was removed in this change, so it was compared with the one on the base branch`;
-    const removed: Finding = { key: 'baseline', mode: 'block', text, fix: 'Restore the file' };
-    return { baseline, comparison, findings: [...comparison.findings, removed], loosened: [`\`${BASELINE_PATH}\` (deleted)`], unlocked };
-  }
-  // By the base branch's config: a limit raised in this change does not turn a violation into an accepted one.
-  const accepting = judge(known(align(committed, now.metrics, change), now));
-  const { tolerance } = config.coverage;
-  const slack = Math.ceil((proposed.coverableLines * tolerance) / 100);
-  const padding = excess(committed, { base, measured: proposed.metrics }, { tolerance, slack });
-  return { baseline, comparison, ...reviewBaseline({ comparison, own, accepting, padding, mode: config.baseline.loosening }), unlocked };
-}
-
+/** Files that change the numbers of code the change does not touch: what is linted, by which version, with which plugins. */
+const MEASURING = /(^|\/)(eslint\.config\.[cm]?[jt]s|\.eslintrc(\.\w+)?|\.eslintignore|package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$/;
 const NEEDS_APPROVAL = "The baseline in this change records it, and that needs someone's approval";
 
-/**
- * The regressions, and what the baseline in the change does about them. Recording one there
- * asks for an exception: `baseline.loosening` says if it still blocks.
- */
-function reviewBaseline(inputs: { comparison: Comparison; own: Comparison; accepting: Comparison; padding: string[]; mode: Mode }): Pick<Ratchet, 'findings' | 'loosened'> {
-  const { comparison, own, accepting, padding, mode } = inputs;
-  const key = 'baseline';
-  const refused = new Set(accepting.findings.map((item) => item.key));
-  const accepted = comparison.findings.filter((item) => item.mode === 'block' && !refused.has(item.key));
+/** `loosened`: the baseline in the change accepts something worse than the one on the base branch. */
+type Ratchet = Pick<Report, 'baseline' | 'unlocked'> & { comparison: Comparison; findings: Finding[]; loosened: boolean };
+
+/** The code against the baseline of the base branch, and then the baseline in the change against both. */
+function compareBaselines({ change, config, ownConfig, base, committed }: Rules, now: Measurement, proposed: Measurement): Ratchet {
+  const reference = base ?? committed;
+  if (!reference) return { baseline: null, comparison: { findings: [], improvements: [] }, findings: [], loosened: false, unlocked: false };
+  // With no baseline on the base branch, the one in the change is what has to hold, by its own config.
+  const [measured, rules] = base ? [now, config] : [proposed, ownConfig];
+  const baseline = known(align(reference, measured.metrics, base && change), measured);
+  const comparison = compare(baseline, measured.metrics, { config: rules, where: measured.where });
+  const file = code(BASELINE_PATH);
+  if (!committed) {
+    const removed: Finding = { key: 'baseline', mode: 'block', text: `${file} was removed in this change, so it was compared with the one on the base branch`, fix: 'Restore the file' };
+    return { baseline, comparison, findings: [...comparison.findings, removed], loosened: true, unlocked: false };
+  }
+  const touched = touchedFiles(change);
+  // On the base branch itself, and where the measuring changed, every file counts and not only the ones touched.
+  const remeasured = proposed !== now || committed.schemaVersion !== SCHEMA_VERSION || change?.files.some(({ path }) => MEASURING.test(path));
+  const all = !base || !change || change.files.length === 0 || remeasured;
+  const review = (by: Config, { metrics, coverableLines }: Measurement): Review =>
+    reviewBaseline(committed, {
+      base: reference,
+      change,
+      measured: metrics,
+      config: by,
+      answersFor: (name) => all || name === null || touched.has(name),
+      slack: Math.ceil((coverableLines * by.coverage.tolerance) / 100),
+    });
+  const { missing, behind, excess, unlocked } = review(ownConfig, proposed);
+  // By the base branch's config: a limit raised in this change does not turn a violation into an accepted one.
+  const unrecorded = new Set((proposed === now ? missing : review(config, now).missing).map(({ key }) => key));
+  const accepted = comparison.findings.filter((item) => item.mode === 'block' && !unrecorded.has(item.key));
+  const mode = config.baseline.loosening;
   const findings = comparison.findings.map((item): Finding =>
     accepted.includes(item) ? { ...item, mode, text: `Baseline loosened: ${item.text}`, fix: `${item.fix}. ${NEEDS_APPROVAL}` } : item,
   );
-  if (padding.length > 0) {
-    const text = `Baseline loosened: ${BASELINE_PATH} allows more than this change needs (${shortList(padding, '; ')})`;
-    findings.push({ key, mode, text, fix: 'Run `baseline` to write it from the code' });
-  }
-  const reported = new Set(comparison.findings.map((item) => item.key));
-  const stale = own.findings.filter((item) => item.mode === 'block' && !reported.has(item.key));
-  if (stale.length > 0) {
-    const reasons = shortList(stale.map(({ text }) => text), '; ');
-    findings.push({ key, mode: 'block', text: `${BASELINE_PATH} does not describe this change: ${reasons}`, fix: 'Run `baseline` and commit it, or the base branch fails after the merge' });
-  }
-  return { findings, loosened: accepted.length + padding.length > 0 ? [`\`${BASELINE_PATH}\` accepts worse numbers than the one on the base branch`] : [] };
+  const add = (severity: Mode, text: string, details: string[], fix: string): void => {
+    if (details.length > 0) findings.push({ key: 'baseline', mode: severity, text: `${text} (${shortList(details, '; ')})`, fix });
+  };
+  const reported = new Set(comparison.findings.map(({ key }) => key));
+  add(mode, `Baseline loosened: ${file} allows more than this change needs`, excess, 'Run `baseline` to write it from the code');
+  const stale = missing.filter(({ key }) => !reported.has(key)).map(({ text }) => text);
+  add('block', `${file} does not describe the code of this change`, stale, 'Run `baseline` and commit the file, or the next pull request is blamed for it');
+  add('warn', `${file} is behind the code in files this change does not touch`, behind, 'Run `baseline` in a pull request of its own');
+  return { baseline, comparison, findings, loosened: accepted.length + excess.length > 0, unlocked: unlocked && comparison.improvements.length > 0 };
 }

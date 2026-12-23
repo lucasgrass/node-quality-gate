@@ -51,7 +51,7 @@ test('renderMarkdown shows one table with deltas, the lists and the marker', () 
     MARKER,
   ];
   for (const expected of expectedLines) assert.ok(lines.includes(expected), `missing line: ${expected}`);
-  assert.match(markdown, /A fix changes the code and leaves the check as it is\..*--allow-regression/);
+  assert.match(markdown, /a fix changes the code and leaves the check as it is\..*--allow-regression/);
   assert.match(markdown, /<sub>Not checked here: .*<br>node-quality-gate 0\.3\.0<\/sub>/);
   assert.doesNotMatch(markdown, /### (Warnings|Notes)|changes how it is checked/);
 });
@@ -68,7 +68,7 @@ test('renderMarkdown on a first run shows dashes and nothing to fix', () => {
   assert.ok(markdown.startsWith('## Quality gate ✅ passed\n\nJudged with'));
   assert.ok(markdown.includes('| Lines coverage | — | 10.42% | — |'));
   assert.ok(markdown.includes('Patch coverage: skipped (only 3 changed lines to cover, minimum 20).'));
-  assert.doesNotMatch(markdown, /A fix changes|lock them in|no test runs:/);
+  assert.doesNotMatch(markdown, /a fix changes|lock them in|no test runs:/);
 });
 
 test('renderMarkdown caps the list of uncovered lines', () => {

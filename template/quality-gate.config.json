@@ -18,7 +18,10 @@
     "only": "block",
     "skipped": "warn",
     "changed": "warn",
-    "files": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/__snapshots__/**", "**/test/**", "**/tests/**"]
+    "files": [
+      "**/*.test.*", "**/*.spec.*", "**/*.cy.*", "**/*-test.*", "**/*_test.*", "**/test-*.*", "**/test.*",
+      "**/__tests__/**", "**/__snapshots__/**", "**/test/**", "**/tests/**"
+    ]
   },
   "typeEscapes": { "enabled": true, "mode": "warn" },
   "lockfile": { "enabled": true, "mode": "block" },

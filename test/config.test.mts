@@ -82,6 +82,7 @@ test('parseConfig uses the defaults without a file, names the file it cannot par
     const config = parseConfig(null, 'quality-gate.config.json');
     assert.equal(config.eslint.command, 'bunx eslint');
     assert.equal(config.size.maxLines, 400);
+    assert.equal(parseConfig('\uFEFF{ "size": { "maxLines": 9 } }', 'x').size.maxLines, 9, 'a byte order mark is not content');
     assert.throws(() => parseConfig('{', 'quality-gate.config.json'), /quality-gate\.config\.json is not valid JSON/);
   } finally {
     if (previous === undefined) delete process.env.QG_ESLINT_COMMAND;

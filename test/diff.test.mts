@@ -24,6 +24,10 @@ test('parseAddedLines reads added ranges, and a changed line cannot pass for a h
     '@@ -20,2 +23,0 @@',
     '-gone',
     '-gone',
+    'diff --git "a/src/b\\"c\\\\d\\t\\001.ts" "b/src/b\\"c\\\\d\\t\\001.ts"',
+    '+++ "b/src/b\\"c\\\\d\\t\\001.ts"',
+    '@@ -0,0 +7 @@',
+    '+x',
     'diff --git a/old.ts b/old.ts',
     '--- a/old.ts',
     '+++ /dev/null',
@@ -32,7 +36,7 @@ test('parseAddedLines reads added ranges, and a changed line cannot pass for a h
     '-b',
     '',
   ].join('\n');
-  assert.deepEqual([...parseAddedLines(diff)], [['src/a.ts', [1, 2, 3, 13]]]);
+  assert.deepEqual([...parseAddedLines(diff)], [['src/a.ts', [1, 2, 3, 13]], ['src/b"c\\d\t\x01.ts', [7]]]);
 });
 
 test('parseNameStatus tells new, changed, renamed and deleted files apart', () => {
@@ -59,6 +63,7 @@ test('readChange compares the working tree with the merge base, from the root an
   repo.commit('change');
   repo.write('packages/web/ação.ts', 'const a = 1;\nconst b = 2;\n');
   repo.write('packages/api/untracked.ts', 'a\nb');
+  repo.write('packages/api/untracked.bin', 'a\nb');
   repo.write('dist/ignored.ts', 'x\n');
 
   const change = readChange('main', join(repo.dir, 'packages/api'));
@@ -68,10 +73,12 @@ test('readChange compares the working tree with the merge base, from the root an
   assert.deepEqual(change.files.toSorted((a, b) => (a.path < b.path ? -1 : 1)), [
     { path: 'packages/api/src/gone.ts', from: 'packages/api/src/gone.ts', deleted: true },
     { path: 'packages/api/src/new.ts', from: 'packages/api/src/old name.ts', deleted: false },
+    { path: 'packages/api/untracked.bin', from: null, deleted: false },
     { path: 'packages/api/untracked.ts', from: null, deleted: false },
     { path: 'packages/web/ação.ts', from: 'packages/web/ação.ts', deleted: false },
   ]);
   assert.deepEqual([...change.added], [['src/new.ts', [21]], ['untracked.ts', [1, 2]]]);
+  assert.deepEqual([...change.before], [['packages/api/src/gone.ts', 'export {};\n'], ['packages/api/src/old name.ts', `${long}\n`], ['packages/web/ação.ts', 'const a = 1;\n']]);
   assert.equal(localPath(change, 'packages/web/ação.ts'), null);
   assert.equal(textBefore(change, 'packages/web/ação.ts'), 'const a = 1;\n');
   assert.equal(textAfter(change, 'packages/web/ação.ts'), 'const a = 1;\nconst b = 2;\n');

@@ -6,8 +6,8 @@ import {
   measurePatchCoverage,
   parseLcov,
   patchLines,
-  unmeasuredFiles,
-  untestedFiles,
+  findUnmeasured,
+  findUntested,
 } from '../template/scripts/quality-gate/coverage.mts';
 
 const CWD = '/repo';
@@ -71,15 +71,15 @@ test('describeLines joins consecutive lines', () => {
   assert.deepEqual(describeLines(new Map([['src/b.ts', [7, 1, 2, 3]], ['src/a.ts', [5]]])), ['src/a.ts:5', 'src/b.ts:1-3, 7']);
 });
 
-test('unmeasuredFiles lists changed sources the report skips, next to files it covers', () => {
+test('findUnmeasured lists changed sources the report skips, next to files it covers', () => {
   const coverage = parseLcov(LCOV, CWD);
   const sources = new Set(['src/a.ts', 'src/new.ts', 'src/deep/er.ts', 'tools/build.ts', 'eslint.config.js']);
   const changed = ['src/a.ts', 'src/new.ts', 'src/deep/er.ts', 'src/new.ts', 'tools/build.ts', 'eslint.config.js', 'src/notes.md'];
-  assert.deepEqual(unmeasuredFiles(changed, coverage, sources), ['src/deep/er.ts', 'src/new.ts']);
-  assert.deepEqual(unmeasuredFiles(changed, new Map(), sources), [], 'an empty report gives no neighbours to compare with');
+  assert.deepEqual(findUnmeasured(changed, coverage, sources), ['src/deep/er.ts', 'src/new.ts']);
+  assert.deepEqual(findUnmeasured(changed, new Map(), sources), [], 'an empty report gives no neighbours to compare with');
 });
 
-test('untestedFiles lists new sources the report covers with no line hit', () => {
+test('findUntested lists new sources the report covers with no line hit', () => {
   const lcov = [
     'SF:src/idle.ts\nDA:1,0\nDA:2,0\nLF:2\nLH:0\nend_of_record',
     'SF:src/used.ts\nDA:1,3\nLF:1\nLH:1\nend_of_record',
@@ -89,5 +89,5 @@ test('untestedFiles lists new sources the report covers with no line hit', () =>
   const coverage = parseLcov(lcov, CWD);
   const sources = new Set(['src/idle.ts', 'src/used.ts', 'src/types.ts', 'src/absent.ts']);
   const created = ['src/used.ts', 'src/idle.ts', 'src/idle.ts', 'src/types.ts', 'src/absent.ts', 'src/idle.test.ts'];
-  assert.deepEqual(untestedFiles(created, coverage, sources), ['src/idle.ts']);
+  assert.deepEqual(findUntested(created, coverage, sources), ['src/idle.ts']);
 });

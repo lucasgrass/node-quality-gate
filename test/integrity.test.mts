@@ -47,10 +47,16 @@ test('adding tests, moving them, renaming the file and formatting it are quiet',
 test('lines an existing test lost, a deleted test and one renamed out of the suite are reported', () => {
   repo.write('src/math.test.ts', SUITE.replace('toBe(3)', 'toBeDefined()'));
   repo.git('mv', 'src/other.test.ts', 'src/other.old.ts');
-  assert.deepEqual(testChanges(change(), isTest).rewritten, ['src/math.test.ts (1 line)', 'src/other.test.ts (now src/other.old.ts, which is not a test file)']);
+  assert.deepEqual(testChanges(change(), isTest).rewritten, ['`src/math.test.ts` (1 line)', '`src/other.test.ts` (now `src/other.old.ts`, which is not a test file)']);
   repo.branch('change');
   repo.remove('src/other.test.ts');
-  assert.deepEqual(testChanges(change(), isTest).rewritten, ['src/other.test.ts (deleted)']);
+  assert.deepEqual(testChanges(change(), isTest).rewritten, ['`src/other.test.ts` (deleted)']);
+});
+
+test('commenting a test out loses its lines, and a comment or a string that says the same does not count', () => {
+  repo.write('src/math.test.ts', SUITE.replace("test('subtracts'", "/* later\ntest('subtracts'").replace(/\n$/, '\n*/\n'));
+  repo.write('src/other.test.ts', SUITE.replace("'adds'", "'adds /* numbers */'"));
+  assert.deepEqual(testChanges(change(), isTest).rewritten, ['`src/math.test.ts` (2 lines)', '`src/other.test.ts` (1 line)']);
 });
 
 test('new .only and skips are found with their lines, and not in strings, comments or old code', () => {
@@ -75,9 +81,9 @@ test('new .only and skips are found with their lines, and not in strings, commen
     "test.todo('g');",
     'repository.find({ skip: 10, take: 5 });',
   ].join('\n'));
-  repo.write('src/not-a-test.ts', "it.only('a', run);\n");
+  repo.write('src/app.ts', "it.only('a', run);\n");
   repo.write('.gitattributes', '*.ts binary\n*.js -diff\n');
-  assert.deepEqual(testChanges(change(), isTest), { only: ['src/focus.test.ts:1-4'], skipped: ['test/skips.js:1-7'], rewritten: [] });
+  assert.deepEqual(testChanges(change(), isTest), { only: ['`src/focus.test.ts:1-4`'], skipped: ['`test/skips.js:1-7`'], rewritten: [] });
 });
 
 test('typeEscapes counts any in type positions and the compiler directives', () => {
@@ -106,14 +112,15 @@ test('type escapes are reported when the changed files have more of them, wherev
   repo.write('src/new.test.ts', 'let fake: any; let other: any;\n');
   assert.equal(typeEscapeGrowth(change(), excluded), null, 'one left, one arrived');
   repo.write('src/new.ts', '// @ts-nocheck\nexport let a: any;\nexport let b: any;\n');
-  assert.deepEqual(typeEscapeGrowth(change(), excluded), { before: 2, after: 4, where: ['src/new.ts:1-3'] });
+  assert.deepEqual(typeEscapeGrowth(change(), excluded), { before: 2, after: 4, where: ['`src/new.ts:1-3`'] });
 });
 
 test('controlChanges lists what decides how the change is checked, and nothing else', () => {
   repo.write('.github/workflows/ci.yml', 'on: push\n');
   repo.write('.github/CODEOWNERS', '* @me\n');
   repo.write('packages/api/tsconfig.build.json', {});
-  repo.write('packages/api/vitest.config.ts', 'export default {};\n');
+  for (const file of ['vitest.config.ts', 'vitest.unit.config.ts', 'vite.config.test.ts', 'jest.config.unit.js', '.npmrc']) repo.write(`packages/api/${file}`, '');
+  repo.write('src/configs/jest.ts', '');
   repo.write('scripts/quality-gate/cli.mts', '');
   repo.write('scripts/quality-gate/util.mts', '');
   repo.write('scripts/other.mts', '');
@@ -125,9 +132,18 @@ test('controlChanges lists what decides how the change is checked, and nothing e
     '`.github/CODEOWNERS`',
     '`.github/workflows/ci.yml`',
     '`eslint.config.js` (deleted)',
-    '`package.json`: scripts.test, scripts.lint, scripts.test:unit, jest',
+    '`package.json`: `scripts.test`, `scripts.lint`, `scripts.test:unit`, `jest`',
+    '`packages/api/.npmrc`',
+    '`packages/api/jest.config.unit.js`',
     '`packages/api/tsconfig.build.json`',
+    '`packages/api/vite.config.test.ts`',
     '`packages/api/vitest.config.ts`',
+    '`packages/api/vitest.unit.config.ts`',
     '`scripts/quality-gate/` (the gate itself)',
   ]);
+});
+
+test('the default test files are the names test runners look for', () => {
+  for (const file of ['a.test.ts', 'src/a.spec.js', 'src/a-test.js', 'src/a_test.mjs', 'test-a.js', 'src/test.js', 'e2e/a.cy.js', 'src/__tests__/a.js', 'test/a.js']) assert.ok(isTest(file), file);
+  for (const file of ['src/a.ts', 'src/testing.ts', 'src/latest.ts', 'src/contest.js', 'src/attest-a.ts']) assert.ok(!isTest(file), file);
 });

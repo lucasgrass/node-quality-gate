@@ -10,7 +10,7 @@ const ANNOTATION_LIMIT = 10;
 const LINES_SHOWN = 15;
 
 const HOW_TO_FIX = [
-  'A fix changes the code and leaves the check as it is.',
+  'Except where it says to run `baseline`, a fix changes the code and leaves the check as it is.',
   'To accept a worse number on purpose, run `node scripts/quality-gate/cli.mts baseline --allow-regression`, commit the file',
   'and say why in the pull request: someone who may approve the exception has to merge it.',
 ].join(' ');
@@ -96,7 +96,7 @@ function delta(difference: number, format: Formatter): string {
 export function annotations(report: Report): string[] {
   const warnings = [...(report.checkChanges.length > 0 ? [`This pull request changes how it is checked: ${report.checkChanges.join('; ')}`] : []), ...report.warnings];
   const lines = [...limited('error', report.regressions), ...limited('warning', warnings)];
-  if (report.unlocked && report.improvements.length > 0) {
+  if (report.unlocked) {
     const plural = report.improvements.length === 1 ? 'metric' : 'metrics';
     lines.push(command('notice', `${report.improvements.length} ${plural} improved; run the baseline command to lock them in.`));
   }

@@ -75,7 +75,7 @@ export function coverageTotals(files: Iterable<FileCoverage>): { lines: number; 
  * same directory tree. Most runners only report the files the tests loaded, so a new module
  * without tests would otherwise be invisible to both the totals and patch coverage.
  */
-export function unmeasuredFiles(
+export function findUnmeasured(
   changed: Iterable<string>,
   coverage: ReadonlyMap<string, FileCoverage>,
   sources: ReadonlySet<string>,
@@ -93,9 +93,9 @@ export function unmeasuredFiles(
 /**
  * New source files the coverage report lists with lines to cover and not one of them hit:
  * code that no test loads, or that is only loaded. Files the report does not mention at all
- * are `unmeasuredFiles`.
+ * are found by `findUnmeasured`.
  */
-export function untestedFiles(
+export function findUntested(
   created: Iterable<string>,
   coverage: ReadonlyMap<string, FileCoverage>,
   sources: ReadonlySet<string>,

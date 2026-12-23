@@ -18,6 +18,8 @@ export type Metrics = {
   ruleViolations: Record<string, RuleCounts>;
 };
 
+export const SCHEMA_VERSION = 2;
+
 /** No timestamp or commit on purpose: the file only changes when a number does, so merges stay quiet. */
 export type Baseline = Metrics & { schemaVersion: 1 | 2; tool: string };
 
@@ -25,8 +27,8 @@ export type PatchCoverage =
   | { status: 'measured'; coverable: number; covered: number; percentage: number }
   | { status: 'skipped'; reason: string };
 
-/** A dependency the change adds to a section of package.json. */
-export type NewDependency = { name: string; version: string; section: string };
+/** A dependency the change adds to a section of package.json, or points at another place; then `was` is the earlier version. */
+export type NewDependency = { name: string; version: string; section: string; was: string | null };
 
 export type CodeBlock = { file: string; startLine: number; endLine: number };
 /** A block of code and one of the places that repeat it. */
@@ -49,9 +51,9 @@ export type Report = {
   regressions: string[];
   warnings: string[];
   improvements: string[];
-  /** Improvements the baseline of this change does not record yet. */
+  /** Some of the improvements are not in the baseline of this change yet. */
   unlocked: boolean;
-  /** Things to know that are not about the change: retired config keys, an old baseline format. */
+  /** Things to know that are not about the change: retired config keys, rules on the base branch that cannot be read. */
   notes: string[];
   baseline: Metrics | null;
   current: Metrics;

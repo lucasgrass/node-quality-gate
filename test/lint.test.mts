@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DEFAULT_CONFIG } from '../template/scripts/quality-gate/config.mts';
+import { createRepo } from './repo.mts';
 import {
   countLines,
   countViolations,
@@ -9,6 +10,7 @@ import {
   globToRegExp,
   oversizedFiles,
   parseEslintJson,
+  readSources,
   type LintMessage,
 } from '../template/scripts/quality-gate/lint.mts';
 
@@ -110,4 +112,16 @@ test('countLines and oversizedFiles', () => {
     'src/heavy.ts': { lines: 1, bytes: 21 },
     'src/long.ts': { lines: 5, bytes: 10 },
   });
+});
+
+test('readSources takes the files from git, other kinds only when linted, and leaves vendored ones out', () => {
+  const repo = createRepo();
+  try {
+    for (const file of ['src/a.ts', 'src/ignored-by-eslint.ts', 'src/App.vue', 'src/Other.vue', 'src/a.test.ts', '.yarn/releases/yarn.cjs', '.pnp.cjs', 'node_modules/a/index.js', 'out/a.js']) repo.write(file, 'x\n');
+    repo.write('.gitignore', 'out/\n');
+    const sources = readSources(new Set(['src/App.vue', '.pnp.cjs', 'out/a.js']), excluder(['**/*.test.*']), repo.dir);
+    assert.deepEqual([...sources.keys()].sort(), ['src/App.vue', 'src/a.ts', 'src/ignored-by-eslint.ts']);
+  } finally {
+    repo.dispose();
+  }
 });

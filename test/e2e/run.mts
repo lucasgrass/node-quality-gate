@@ -71,7 +71,7 @@ try {
   step('check without a baseline passes and says so', () => {
     const { stdout } = run('node', [...gate, 'check', '--base', 'HEAD']);
     assert.match(stdout, /Quality gate ✅ passed/);
-    assert.match(stdout, /Judged with the config and baseline of this change, because the base branch has none yet/);
+    assert.match(stdout, /Judged with the config and baseline of this change, because the base branch has none here/);
     assert.match(stdout, /No quality-gate\.baseline\.json yet/);
   });
 
@@ -108,12 +108,12 @@ try {
       GITHUB_STEP_SUMMARY: summary,
     });
     assert.match(stdout, /Quality gate ❌ \d+ regressions/);
-    assert.match(stdout, /- src\/generated\.ts has 450 lines and \d+ bytes, over the limit of 400 lines or 40000 bytes/);
-    assert.match(stdout, /- complexity \(limit 20\) violations went from 0 to 1: src\/legacy\.ts:\d+ \(0 -> 1\)/);
+    assert.match(stdout, /- `src\/generated\.ts` has 450 lines and \d+ bytes, over the limit of 400 lines or 40000 bytes/);
+    assert.match(stdout, /- complexity \(limit 20\) violations went from 0 to 1: `src\/legacy\.ts:\d+` \(0 -> 1\)/);
     assert.match(stdout, /- Lines coverage dropped from [\d.]+% to [\d.]+%, and lines no test runs went from \d+ to \d+/);
-    assert.match(stdout, /- Duplicated fragments went from 0 to 2: src\/legacy-copy\.ts:\d+-\d+ repeats src\/legacy\.ts:\d+-\d+/);
-    assert.match(stdout, /- Patch coverage [\d.]+% is below the minimum of 80% .* No test runs .*src\/legacy\.ts:\d+/);
-    assert.match(stdout, /^::error title=Quality gate::src\/generated\.ts has 450 lines/m);
+    assert.match(stdout, /- Duplicated fragments went from 0 to 2: `src\/legacy-copy\.ts:\d+-\d+` repeats `src\/legacy\.ts:\d+-\d+`/);
+    assert.match(stdout, /- Patch coverage [\d.]+% is below the minimum of 80% .* No test runs .*`src\/legacy\.ts:\d+/);
+    assert.match(stdout, /^::error title=Quality gate::`src\/generated\.ts` has 450 lines/m);
     assert.match(stdout, /^::warning title=Quality gate::Patch coverage/m);
     assert.match(readFileSync(summary, 'utf8'), /## Quality gate ❌/);
     const report = JSON.parse(readFileSync(join(example, 'reports/quality-gate.json'), 'utf8'));

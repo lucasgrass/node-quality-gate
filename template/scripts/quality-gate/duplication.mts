@@ -15,12 +15,33 @@ export const IMPORT_LINE = /^(import[\s{(*L]|export\s+(\*|\{[^}]*\})\s+from\b|(c
 export const PUNCTUATION_ONLY = /^[{}()[\];,.:]*$/;
 const TOKEN = /\w+|[^\s\w]/g;
 
-type ScanState = { inBlockComment: boolean; inTemplate: boolean };
+/**
+ * What is read as one unit, so a quote or a comment sign inside one of them starts nothing: a
+ * comment, a string, a template, a regular expression. A `/` starts a regular expression after
+ * an operator, a keyword or a line break; elsewhere it is a division or a tag.
+ */
+const UNIT = new RegExp(
+  [
+    /\/\*[^]*?(?:\*\/|$(?![^]))/,
+    /\/\/[^\n\r\u2028\u2029]*/,
+    /"[^"\\\n]*(?:\\[^][^"\\\n]*)*"?/,
+    /'[^'\\\n]*(?:\\[^][^'\\\n]*)*'?/,
+    /`[^`\\]*(?:\\[^][^`\\]*)*`?/,
+    /\/(?<=(?:^|[(,=:[!&|?{;+*%~^-]|=>|\b(?:return|typeof|case|in|of|throw|else|do|void|delete|yield|await))\s*\/)(?!>)(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/,
+  ]
+    .map(({ source }) => source)
+    .join('|'),
+  'gm',
+);
 
-/** Every line of the source without its comments, and with string contents replaced by `L`. */
-export function stripSource(source: string): string[] {
-  const state: ScanState = { inBlockComment: false, inTemplate: false };
-  return source.split('\n').map((raw) => stripLine(raw, state).replace(/\s+/g, ' ').trim());
+/** Every line of the source without its comments, and with the contents of literals replaced by `L` unless they are to be kept. */
+export function stripSource(source: string, literals: 'keep' | 'drop' = 'drop'): string[] {
+  const code = source.replace(UNIT, (unit) => {
+    const comment = /^\/[/*]/.test(unit);
+    if (!comment && literals === 'keep') return unit;
+    return `${comment ? ' ' : 'L'}${unit.replace(/[^\n]+/g, '')}`; // the lines keep their numbers
+  });
+  return code.split('\n').map((line) => line.replace(/\s+/g, ' ').trim());
 }
 
 /** Code lines worth comparing, with their original line number and token count. */
@@ -33,52 +54,6 @@ export function normalizeSource(source: string): CodeLine[] {
     result.push({ line: index + 1, text, tokens: (text.match(TOKEN) ?? []).length });
   });
   return result;
-}
-
-/** One line without comments, with every string literal replaced by `L`. */
-function stripLine(raw: string, state: ScanState): string {
-  let out = '';
-  for (let i = 0; i < raw.length; i++) {
-    const char = raw.charAt(i);
-    const next = raw.charAt(i + 1);
-    if (state.inBlockComment) {
-      if (char === '*' && next === '/') {
-        state.inBlockComment = false;
-        i++;
-      }
-    } else if (state.inTemplate) {
-      const end = closingQuote(raw, i, '`');
-      if (end === -1) return out;
-      state.inTemplate = false;
-      out += 'L';
-      i = end;
-    } else if (char === '/' && next === '*') {
-      state.inBlockComment = true;
-      i++;
-    } else if (char === '/' && next === '/') {
-      return out;
-    } else if (char === '"' || char === "'" || char === '`') {
-      const end = closingQuote(raw, i + 1, char);
-      if (end === -1) {
-        state.inTemplate = char === '`';
-        return `${out}L`;
-      }
-      out += 'L';
-      i = end;
-    } else {
-      out += char;
-    }
-  }
-  return out;
-}
-
-/** Index of the closing quote, honouring backslash escapes; -1 when the line ends first. */
-function closingQuote(raw: string, from: number, quote: string): number {
-  for (let i = from; i < raw.length; i++) {
-    if (raw.charAt(i) === '\\') i++;
-    else if (raw.charAt(i) === quote) return i;
-  }
-  return -1;
 }
 
 /** Every duplicated block, with one of the places that repeat it. */

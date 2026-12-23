@@ -6,7 +6,7 @@
 import { localPath, textAfter, textBefore, type Change, type ChangedFile } from './diff.mts';
 import { IMPORT_LINE, PUNCTUATION_ONLY, stripSource } from './duplication.mts';
 import { SOURCE } from './lint.mts';
-import { isRecord, lineRanges, parseJson, shortList } from './util.mts';
+import { code, isRecord, lineRanges, parseJson, shortList } from './util.mts';
 
 type Matcher = (file: string) => boolean;
 
@@ -20,7 +20,7 @@ const SKIP = new RegExp(
 );
 
 export type TestChanges = {
-  /** Added `.only` and added skips, as `file:12, 20`. */
+  /** Added `.only` and added skips, as "`file:12, 20`". */
   only: string[];
   skipped: string[];
   /** Existing test files that lost lines, with how many; deleted ones say so. */
@@ -33,20 +33,20 @@ export function testChanges(change: Change, isTest: Matcher): TestChanges {
     const file = localPath(change, path) ?? path;
     const before = localPath(change, from ?? '');
     if (before !== null && isTestSource(before, isTest)) {
-      if (deleted) result.rewritten.push(`${before} (deleted)`);
-      else if (!isTestSource(file, isTest)) result.rewritten.push(`${before} (now ${file}, which is not a test file)`);
+      if (deleted) result.rewritten.push(`${code(before)} (deleted)`);
+      else if (!isTestSource(file, isTest)) result.rewritten.push(`${code(before)} (now ${code(file)}, which is not a test file)`);
       else {
         const lost = lostLines(textBefore(change, from) ?? '', textAfter(change, path) ?? '');
-        if (lost !== null) result.rewritten.push(`${file} (${lost})`);
+        if (lost !== null) result.rewritten.push(`${code(file)} (${lost})`);
       }
     }
     if (deleted || !isTestSource(file, isTest)) continue;
     const added = new Set(change.added.get(file));
-    const code = stripSource(textAfter(change, path) ?? '');
-    const matching = (pattern: RegExp): number[] => [...added].filter((line) => pattern.test(code[line - 1] ?? ''));
+    const source = stripSource(textAfter(change, path) ?? '');
+    const matching = (pattern: RegExp): number[] => [...added].filter((line) => pattern.test(source[line - 1] ?? ''));
     for (const [pattern, list] of [[ONLY, result.only], [SKIP, result.skipped]] as const) {
       const lines = matching(pattern);
-      if (lines.length > 0) list.push(`${file}:${lineRanges(lines)}`);
+      if (lines.length > 0) list.push(code(`${file}:${lineRanges(lines)}`));
     }
   }
   return result;
@@ -73,8 +73,7 @@ function lostLines(before: string, after: string): string | null {
 }
 
 function demands(source: string): string[] {
-  const lines = source.split('\n').map((line) => line.replace(/\s+/g, ' ').trim());
-  return lines.filter((line) => !/^(\/\/|\/\*|\*)/.test(line) && !IMPORT_LINE.test(line) && !PUNCTUATION_ONLY.test(line));
+  return stripSource(source, 'keep').filter((line) => !IMPORT_LINE.test(line) && !PUNCTUATION_ONLY.test(line));
 }
 
 // --- Type escapes ------------------------------------------------------------
@@ -86,9 +85,9 @@ const TYPESCRIPT = /\.[cm]?tsx?$/;
 
 /** The line of every way around the type checker; a line with two is listed twice. */
 export function typeEscapes(source: string, file: string): number[] {
-  const code = TYPESCRIPT.test(file) ? stripSource(source) : [];
+  const stripped = TYPESCRIPT.test(file) ? stripSource(source) : [];
   return source.split('\n').flatMap((raw, index) => {
-    const count = (code[index]?.match(ANY)?.length ?? 0) + (DIRECTIVE.test(raw) ? 1 : 0);
+    const count = (stripped[index]?.match(ANY)?.length ?? 0) + (DIRECTIVE.test(raw) ? 1 : 0);
     return Array.from({ length: count }, () => index + 1);
   });
 }
@@ -109,7 +108,7 @@ export function typeEscapeGrowth(change: Change, excluded: Matcher): { before: n
     if (file === null || now.length <= was) continue;
     const added = new Set(change.added.get(file));
     const fresh = now.filter((line) => added.has(line));
-    where.push(`${file}:${lineRanges(fresh.length > 0 ? fresh : now)}`);
+    where.push(code(`${file}:${lineRanges(fresh.length > 0 ? fresh : now)}`));
   }
   return after > before ? { before, after, where } : null;
 }
@@ -122,24 +121,30 @@ const CONTROL_FILES = [
   /(^|\/)CODEOWNERS$/,
   /(^|\/)(eslint\.config\.[cm]?[jt]s|\.eslintrc(\.\w+)?|\.eslintignore|eslint-suppressions\.json)$/,
   /(^|\/)tsconfig[^/]*\.json$/,
-  /(^|\/)(vitest|vite|jest|playwright)\.(config|workspace)\.([cm]?[jt]s|json)$/,
+  /(^|\/)(vitest|vite|jest|playwright|cypress)\.([\w-]+\.)*(config|workspace)\.([\w-]+\.)*([cm]?[jt]s|json)$/,
   /(^|\/)(\.c8rc|\.nycrc|\.mocharc)(\.\w+)?$/,
-  /(^|\/)bunfig\.toml$/,
+  /(^|\/)(bunfig\.toml|\.npmrc|\.yarnrc\.yml)$/,
 ];
 const CONTROL_SCRIPT = /^(pre|post)?(lint|test|typecheck|type-check|check)\b/;
 const CONTROL_FIELDS = ['jest', 'eslintConfig', 'c8', 'nyc', 'mocha'];
 
-/** The files of the change that alter how it is checked. `gateFolder` is relative to the repository root. */
-export function controlChanges(change: Change, gateFolder: string): string[] {
+/**
+ * The files of the change that alter how it is checked. `gateFolder` is relative to the
+ * repository root. A change that adds the gate brings files of this kind; there only the
+ * ones that already existed are named, and with them a gate that was in another folder.
+ */
+export function controlChanges(change: Change, gateFolder: string, adopting = false): string[] {
   const found = new Set<string>();
+  const patterns = adopting ? [...CONTROL_FILES, /(^|\/)quality-gate\.(config|baseline)\.json$/] : CONTROL_FILES;
   for (const file of change.files) {
+    if (adopting && file.from === null) continue;
     for (const path of [file.path, file.from ?? file.path]) {
-      if (path.startsWith(`${gateFolder}/`)) found.add(`\`${gateFolder}/\` (the gate itself)`);
-      else if (CONTROL_FILES.some((pattern) => pattern.test(path))) found.add(`\`${path}\`${file.deleted ? ' (deleted)' : ''}`);
+      if (path.startsWith(`${gateFolder}/`)) found.add(`${code(`${gateFolder}/`)} (the gate itself)`);
+      else if (patterns.some((pattern) => pattern.test(path))) found.add(`${code(path)}${file.deleted ? ' (deleted)' : ''}`);
     }
     if (/(^|\/)package\.json$/.test(file.path)) {
       const keys = controlKeys(change, file);
-      if (keys.length > 0) found.add(`\`${file.path}\`: ${shortList(keys)}`);
+      if (keys.length > 0) found.add(`${code(file.path)}: ${shortList(keys.map(code))}`);
     }
   }
   return [...found].sort();
