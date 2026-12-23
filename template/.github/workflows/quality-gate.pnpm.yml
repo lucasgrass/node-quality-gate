@@ -1,4 +1,4 @@
-# node-quality-gate v0.2.0 — https://github.com/lucasgrass/node-quality-gate
+# node-quality-gate v0.3.0 — https://github.com/lucasgrass/node-quality-gate
 # Quality gate for projects using pnpm. Copy to .github/workflows/quality-gate.yml.
 #
 # Expects in your project:
@@ -24,12 +24,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: read
-      pull-requests: write
+      contents: read # this job runs the pull request's own code, so it gets nothing else
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # patch coverage diffs the pull request against its base branch
+          fetch-depth: 0 # the change is judged by the config and baseline of its base branch
+          persist-credentials: false
 
       # Reads the pnpm version from "packageManager" in package.json; add "with: version: 10" otherwise
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -47,40 +47,65 @@ jobs:
       - name: Audit (critical)
         run: pnpm audit --audit-level=critical
 
-      # 3. High vulnerabilities only warn
-      - name: Audit (high)
-        run: pnpm audit --audit-level=high || echo "::warning title=Audit::High severity vulnerabilities found; see this step's log."
-
-      # 4. The project's own lint; errors fail here
+      # 3. The project's own lint; errors fail here
       - name: Lint
         run: pnpm run lint
+
+      # 4. Types. With project references use "tsc -b --noEmit" here. If tsconfig.json includes scripts/
+      #    and does not set "allowImportingTsExtensions", exclude scripts/quality-gate in it.
+      - name: Typecheck
+        if: hashFiles('tsconfig.json') != ''
+        run: pnpm exec tsc --noEmit
 
       # 5. Tests with coverage; must write coverage/lcov.info
       - name: Tests with coverage
         run: pnpm run test:coverage
 
-      # 6. The ratchet: compares with quality-gate.baseline.json and fails on regressions
+      # 6. The ratchet: compares with the baseline of the base branch and fails on regressions
       - name: Quality gate
         run: node scripts/quality-gate/cli.mts check
         env:
           QG_ESLINT_COMMAND: pnpm exec eslint
 
-      # 7. Sticky comment on the pull request (the job summary is written by the script).
-      #    Skipped on pull requests from forks, where GITHUB_TOKEN is read-only.
-      - name: Comment on the pull request
-        if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-        continue-on-error: true
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      # 7. Coverage and reports as artifacts; the next job reads the report from here
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-gate
+          path: |
+            coverage/
+            reports/
+          if-no-files-found: ignore
+
+  # 8. Sticky comment on the pull request, in a job of its own: it can write to the pull request and
+  #    runs none of its code. Skipped on pull requests from forks, where the token is read-only; the
+  #    job summary has the same report.
+  comment:
+    name: Comment on the pull request
+    needs: quality-gate
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true # there is none when the job failed before the tests
+        with:
+          name: quality-gate
+          path: artifact
+
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const fs = require('node:fs');
             const marker = '<!-- node-quality-gate -->';
-            const path = 'reports/quality-gate.md';
-            if (!fs.existsSync(path)) {
-              core.info('No quality gate report to post (an earlier step failed).');
-              return;
-            }
-            let body = fs.readFileSync(path, 'utf8');
+            const path = 'artifact/reports/quality-gate.md';
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            let body = fs.existsSync(path)
+              ? fs.readFileSync(path, 'utf8')
+              : `## Quality gate ❌ no report\n\nA step failed before anything could be measured. See [the run](${run}).\n\n${marker}`;
             const limit = 65000; // GitHub rejects comment bodies over 65536 characters
             if (body.length > limit) {
               body = `${body.slice(0, limit)}\n\n_Report truncated; see the quality-gate artifact._\n${marker}`;
@@ -99,14 +124,3 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
-
-      # 8. Coverage and reports as artifacts
-      - name: Upload reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: quality-gate
-          path: |
-            coverage/
-            reports/
-          if-no-files-found: ignore
