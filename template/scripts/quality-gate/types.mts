@@ -1,29 +1,25 @@
 /** Types shared by the quality gate modules. */
 
-export type CoverageMetrics = { lines: number; functions: number; branches: number };
-export const COVERAGE_KEYS = ['lines', 'functions', 'branches'] as const;
-export type CoverageKey = (typeof COVERAGE_KEYS)[number];
+/** `warn` lists a finding; `block` makes it a regression, which fails the gate. */
+export type Mode = 'warn' | 'block';
 
-export type DuplicationMetrics = { percentage: number; fragments: number };
-export type ViolationMetrics = { qualityRules: number; oversizedFiles: number };
+/** `uncovered` is null in baselines written by 0.1 and 0.2, which did not record it. */
+export type CoverageMetrics = { lines: number; uncovered: number | null };
 export type FileSize = { lines: number; bytes: number };
 export type RuleCounts = Record<string, number>;
 
+/** What the baseline records and `check` measures. */
 export type Metrics = {
   coverage: CoverageMetrics;
-  duplication: DuplicationMetrics;
-  violations: ViolationMetrics;
-  /** Files over the size limits, keyed by repository-relative path. */
+  duplicatedFragments: number;
+  /** Files over the size limits, keyed by path. */
   oversized: Record<string, FileSize>;
   /** Quality-rule violations per file and rule. */
   ruleViolations: Record<string, RuleCounts>;
 };
 
 /** No timestamp or commit on purpose: the file only changes when a number does, so merges stay quiet. */
-export type Baseline = Metrics & {
-  schemaVersion: 1;
-  tool: string;
-};
+export type Baseline = Metrics & { schemaVersion: 1 | 2; tool: string };
 
 export type PatchCoverage =
   | { status: 'measured'; coverable: number; covered: number; percentage: number }
@@ -32,22 +28,42 @@ export type PatchCoverage =
 /** A dependency the change adds to a section of package.json. */
 export type NewDependency = { name: string; version: string; section: string };
 
-export type DuplicatedBlock = { file: string; startLine: number; endLine: number };
+export type CodeBlock = { file: string; startLine: number; endLine: number };
+/** A block of code and one of the places that repeat it. */
+export type DuplicatedBlock = CodeBlock & { copyOf: CodeBlock };
 
-export type Verdict = { regressions: string[]; warnings: string[]; improvements: string[] };
+/**
+ * One thing worth saying about the change: what is wrong and where, and what a correct fix
+ * does. `key` names what was compared, so two comparisons can be matched.
+ */
+export type Finding = { key: string; mode: Mode; text: string; fix: string };
 
-export type Report = Verdict & {
+export type Report = {
   tool: string;
   status: 'pass' | 'fail';
   generatedAt: string;
-  baselineSource: string;
+  /** Whose config and baseline the change was judged with. */
+  judgedBy: string;
+  /** How the change alters its own checks: workflows, gate, lint, compiler and test-runner settings. */
+  checkChanges: string[];
+  regressions: string[];
+  warnings: string[];
+  improvements: string[];
+  /** Improvements the baseline of this change does not record yet. */
+  unlocked: boolean;
+  /** Things to know that are not about the change: retired config keys, an old baseline format. */
+  notes: string[];
   baseline: Metrics | null;
   current: Metrics;
   patchCoverage: PatchCoverage;
+  /** Changed lines no test runs, as `file:10-14, 20`. */
+  uncoveredLines: string[];
   /** Changed source files the coverage report does not mention. */
   unmeasuredFiles: string[];
   /** New source files the coverage report lists without a single line hit. */
   untestedFiles: string[];
+  /** Source files in git that ESLint did not lint. */
+  unlintedFiles: string[];
   newDependencies: NewDependency[];
   duplicatedBlocks: DuplicatedBlock[];
 };

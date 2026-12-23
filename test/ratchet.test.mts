@@ -1,185 +1,145 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DEFAULT_CONFIG, type Config } from '../template/scripts/quality-gate/config.mts';
-import {
-  compare,
-  dependenciesWarning,
-  holdTolerated,
-  judge,
-  parseBaseline,
-  toBaseline,
-  unmeasuredWarning,
-  untestedWarning,
-} from '../template/scripts/quality-gate/ratchet.mts';
-import type { Metrics, PatchCoverage } from '../template/scripts/quality-gate/types.mts';
+import { DEFAULT_CONFIG, resolveConfig } from '../template/scripts/quality-gate/config.mts';
+import type { Change, ChangedFile } from '../template/scripts/quality-gate/diff.mts';
+import { align, compare, excess, freshCopies, parseBaseline, toBaseline, type Where } from '../template/scripts/quality-gate/ratchet.mts';
+import type { Baseline, Metrics } from '../template/scripts/quality-gate/types.mts';
+import { BASELINE, CURRENT, LLM } from './fixtures.mts';
 
-const LLM = 'electron/local-llm/LocalLLMService.js';
-const API_TAB = 'src/components/settings/ApiTab.js';
-const SKIPPED: PatchCoverage = { status: 'skipped', reason: 'test' };
+const NOWHERE: Where = { violations: {}, copies: [] };
 
-/** The numbers from the original pipeline's PR comment. */
-export const BASELINE: Metrics = {
-  coverage: { lines: 7.16, functions: 7.11, branches: 5.48 },
-  duplication: { percentage: 2.2, fragments: 95 },
-  violations: { qualityRules: 483, oversizedFiles: 19 },
-  oversized: { [LLM]: { lines: 1008, bytes: 36385 }, [API_TAB]: { lines: 3064, bytes: 154245 } },
-  ruleViolations: { [LLM]: { 'max-depth': 2 } },
-};
+function change(files: Array<Partial<ChangedFile> & { path: string }>, prefix = ''): Change {
+  const complete = files.map((file) => ({ from: file.path, deleted: false, ...file }));
+  return { mergeBase: 'abc', root: '/repo', prefix, files: complete, added: new Map(files.map(({ path }) => [path.slice(prefix.length), [1, 2, 3]])) };
+}
 
-export const CURRENT: Metrics = {
-  coverage: { lines: 10.42, functions: 9.81, branches: 7.97 },
-  duplication: { percentage: 2.04, fragments: 95 },
-  violations: { qualityRules: 467, oversizedFiles: 17 },
-  oversized: { [LLM]: { lines: 1140, bytes: 42083 }, [API_TAB]: { lines: 3144, bytes: 158588 } },
-  ruleViolations: { [LLM]: { 'max-depth': 9 } },
-};
+const texts = (before: Metrics, after: Metrics, where = NOWHERE, config = DEFAULT_CONFIG): string[] =>
+  compare(before, after, { config, where }).findings.map(({ mode, text, fix }) => `${mode}: ${text}. ${fix}`);
 
-test('compare reproduces the regressions and improvements of the reference report', () => {
-  const verdict = compare(BASELINE, CURRENT, SKIPPED, DEFAULT_CONFIG);
-  assert.deepEqual(verdict.regressions, [
-    `${LLM} grew from 1008 to 1140 lines while already over the limit`,
-    `${LLM} grew from 36385 to 42083 bytes while already over the limit`,
-    `${API_TAB} grew from 3064 to 3144 lines while already over the limit`,
-    `${API_TAB} grew from 154245 to 158588 bytes while already over the limit`,
-    `max-depth violations increased in ${LLM} (2 -> 9)`,
+test('compare says what got worse, where, and what a fix achieves', () => {
+  const where: Where = { violations: { [LLM]: { complexity: [12, 40, 41, 42] } }, copies: [] };
+  assert.deepEqual(texts(BASELINE, CURRENT, where), [
+    `block: complexity (limit 20) violations went from 2 to 9: ${LLM}:12, 40-42 (2 -> 9). Split the function or remove branches until every piece is within the limit`,
+    `block: ${LLM} grew from 1008 to 1140 lines and from 36385 to 42083 bytes while already over the limit. Move a responsibility to a file of its own`,
   ]);
-  assert.deepEqual(verdict.improvements, [
+  assert.deepEqual(compare(BASELINE, CURRENT, { config: DEFAULT_CONFIG, where }).improvements, [
     'Lines coverage improved from 7.16% to 10.42%',
-    'Functions coverage improved from 7.11% to 9.81%',
-    'Branches coverage improved from 5.48% to 7.97%',
-    'Duplication fell from 2.2% to 2.04%',
-    'Quality rule violations decreased from 483 to 467',
-    'Oversized files decreased from 19 to 17',
+    'max-params violations decreased from 4 to 1',
+    'Oversized files decreased from 3 to 2',
+    'Duplicated fragments decreased from 95 to 90',
   ]);
-  assert.deepEqual(verdict.warnings, []);
 });
 
-test('compare passes without a baseline and within the tolerance', () => {
-  assert.deepEqual(compare(null, CURRENT, SKIPPED, DEFAULT_CONFIG), { regressions: [], warnings: [], improvements: [] });
-  const slightlyWorse: Metrics = {
-    ...BASELINE,
-    coverage: { lines: 7.1, functions: 7.11, branches: 5.48 },
-    duplication: { percentage: 2.25, fragments: 95 },
-  };
-  assert.deepEqual(compare(BASELINE, slightlyWorse, SKIPPED, DEFAULT_CONFIG).regressions, []);
+test('coverage is worse only when the percentage drops and more lines are uncovered', () => {
+  const at = (lines: number, uncovered: number | null): Metrics => ({ ...BASELINE, coverage: { lines, uncovered } });
+  assert.deepEqual(texts(at(80, 200), at(75, 200)), [], 'covered code was deleted; nothing is left untested');
+  assert.deepEqual(texts(at(80, 200), at(79.95, 210)), [], 'inside the tolerance');
+  assert.deepEqual(texts(at(80, 200), at(85, 300)), [], 'more code, most of it tested');
+  assert.match(texts(at(80, 200), at(75, 260))[0] ?? '', /^block: Lines coverage dropped from 80% to 75%, and lines no test runs went from 200 to 260\. /);
+  assert.match(texts(at(80, null), at(75, 200))[0] ?? '', /^block: Lines coverage dropped from 80% to 75%\. /, 'a 0.2 baseline has only the percentage');
 });
 
-test('compare flags drops, new oversized files and totals, but not violations in new files', () => {
+test('a rule counts per file for files the baseline knows and in total for new ones', () => {
+  const rules = (ruleViolations: Metrics['ruleViolations']): Metrics => ({ ...BASELINE, ruleViolations });
+  const before = rules({ 'src/a.ts': { complexity: 2 }, 'src/b.ts': { complexity: 1 } });
+  assert.deepEqual(texts(before, rules({ 'src/a.ts': { complexity: 1 }, 'src/new.ts': { complexity: 2 } })), [], 'moved to a new file');
+  assert.match(texts(before, rules({ 'src/a.ts': { complexity: 3 } }))[0] ?? '', /^block: complexity \(limit 20\) violations grew in one file while the total went from 3 to 3: src\/a\.ts/);
+  assert.match(texts(before, rules({ 'src/a.ts': { complexity: 2 }, 'src/new.ts': { complexity: 2 } }))[0] ?? '', /went from 3 to 4: src\/new\.ts/);
+  assert.deepEqual(texts(rules({}), rules({ 'src/a.ts': { 'max-depth': 3 } })), [], 'a rule the config does not have');
+});
+
+test('each check has its own mode', () => {
   const worse: Metrics = {
-    coverage: { lines: 7.0, functions: 7.11, branches: 5.48 },
-    duplication: { percentage: 2.5, fragments: 96 },
-    violations: { qualityRules: 484, oversizedFiles: 20 },
+    ...BASELINE,
+    duplicatedFragments: 97,
     oversized: { ...BASELINE.oversized, 'src/new.js': { lines: 500, bytes: 1000 } },
-    ruleViolations: { [LLM]: { 'max-depth': 2 }, 'src/new.js': { complexity: 3 } },
+    ruleViolations: { [LLM]: { complexity: 3, 'max-params': 5 } },
   };
-  assert.deepEqual(compare(BASELINE, worse, SKIPPED, DEFAULT_CONFIG).regressions, [
-    'Lines coverage dropped from 7.16% to 7%',
-    'Duplication rose from 2.2% to 2.5%',
-    'Duplicated fragments increased from 95 to 96',
-    'Quality rule violations increased from 483 to 484',
-    'Oversized files increased from 19 to 20',
-    'src/new.js crossed the limit with 500 lines and 1000 bytes',
+  const copies = [{ file: 'src/x.ts', startLine: 8, endLine: 35, copyOf: { file: 'src/legacy.ts', startLine: 1, endLine: 28 } }];
+  const modes = (config = DEFAULT_CONFIG): string[] => texts(BASELINE, worse, { violations: {}, copies }, config).map((text) => text.slice(0, 22));
+  assert.deepEqual(modes(), ['block: complexity (lim', 'warn: max-params (limi', 'block: src/new.js has ', 'warn: Duplicated fragm']);
+  const flipped = resolveConfig({ eslint: { warnOnly: ['complexity'] }, size: { mode: 'warn' }, duplication: { mode: 'block' } });
+  assert.deepEqual(modes(flipped), ['warn: complexity (limi', 'block: max-params (lim', 'warn: src/new.js has 5', 'block: Duplicated frag']);
+  assert.match(texts(BASELINE, worse, { violations: {}, copies }).at(-1) ?? '', /went from 95 to 97: src\/x\.ts:8-35 repeats src\/legacy\.ts:1-28\./);
+  assert.equal(texts(BASELINE, worse).length, 3, 'copies nobody added in this change are not its problem');
+});
+
+test('freshCopies keeps the blocks on added lines and names each pair once', () => {
+  const a = { file: 'src/a.ts', startLine: 2, endLine: 13 };
+  const b = { file: 'src/b.ts', startLine: 2, endLine: 24 };
+  const blocks = [{ ...a, copyOf: b }, { ...b, copyOf: a }];
+  assert.deepEqual(freshCopies(blocks, change([{ path: 'src/b.ts' }])), [blocks[1]]);
+  assert.deepEqual(freshCopies(blocks, change([{ path: 'src/a.ts' }, { path: 'src/b.ts' }])), [blocks[0]]);
+  assert.deepEqual(freshCopies(blocks, change([{ path: 'src/c.ts' }])), []);
+  assert.deepEqual(freshCopies(blocks, null), [blocks[0]]);
+});
+
+test('align compares only the files the change touches, under their new name', () => {
+  const baseline: Baseline = { ...BASELINE, schemaVersion: 2, tool: 't', ruleViolations: { 'src/a.ts': { complexity: 1 }, 'src/b.ts': { complexity: 1 } } };
+  const current: Metrics = { ...BASELINE, ruleViolations: { 'src/a2.ts': { complexity: 2 }, 'src/b.ts': { complexity: 5 }, 'src/c.ts': { complexity: 9 } } };
+  const renamed = change([{ path: 'src/a2.ts', from: 'src/a.ts' }]);
+  assert.deepEqual(align(baseline, current, renamed).ruleViolations, { 'src/a2.ts': { complexity: 1 }, 'src/b.ts': { complexity: 5 }, 'src/c.ts': { complexity: 9 } });
+  const inPackage = change([{ path: 'packages/api/src/a2.ts', from: 'packages/api/src/a.ts' }], 'packages/api/');
+  assert.deepEqual(align(baseline, current, inPackage).ruleViolations['src/a2.ts'], { complexity: 1 });
+  assert.deepEqual(align(baseline, current, change([])).ruleViolations, baseline.ruleViolations, 'on the base branch itself nothing is forgiven');
+  assert.deepEqual(align({ ...baseline, schemaVersion: 1 }, current, change([])).ruleViolations, current.ruleViolations, 'the old format counted differently');
+});
+
+test('excess names what a baseline allows beyond the base branch and the code', () => {
+  const limits = { tolerance: 0.1, slack: 2 };
+  assert.deepEqual(excess(BASELINE, { base: BASELINE, measured: CURRENT }, limits), [], 'not updated after an improvement');
+  assert.deepEqual(excess(CURRENT, { base: BASELINE, measured: CURRENT }, limits), [], 'written by the baseline command');
+  const padded: Metrics = {
+    coverage: { lines: 5, uncovered: 1000 },
+    duplicatedFragments: 99,
+    oversized: { 'src/a.ts': { lines: 900, bytes: 10 } },
+    ruleViolations: { [LLM]: { complexity: 10 } },
+  };
+  assert.deepEqual(excess(padded, { base: BASELINE, measured: CURRENT }, limits), [
+    'lines coverage: 5%, where the code has 10.42%',
+    'uncovered lines: 1000, where 900 is enough',
+    'duplicated fragments: 99, where 95 is enough',
+    'lines in src/a.ts: 900, where 0 is enough',
+    'bytes in src/a.ts: 10, where 0 is enough',
+    `complexity violations in ${LLM}: 10, where 9 is enough`,
   ]);
+  const drifting = (lines: number, uncovered: number): string[] =>
+    excess({ ...BASELINE, coverage: { lines, uncovered } }, { base: { ...BASELINE, coverage: { lines: 79.9, uncovered: 202 } }, measured: { ...BASELINE, coverage: { lines: 80, uncovered: 200 } } }, limits);
+  assert.deepEqual(drifting(79.9, 202), []);
+  assert.equal(drifting(79.8, 204).length, 2, 'the allowance does not add up from one change to the next');
 });
 
-test('patch coverage below the threshold warns by default and blocks when configured', () => {
-  const low: PatchCoverage = { status: 'measured', coverable: 50, covered: 36, percentage: 72 };
-  const message = 'Patch coverage 72% is below the minimum of 80% (36 of 50 changed lines covered)';
-  assert.deepEqual(compare(null, CURRENT, low, DEFAULT_CONFIG).warnings, [message]);
-  const blocking: Config = { ...DEFAULT_CONFIG, patchCoverage: { ...DEFAULT_CONFIG.patchCoverage, mode: 'block' } };
-  assert.deepEqual(compare(null, CURRENT, low, blocking).regressions, [message]);
-  const disabled: Config = { ...DEFAULT_CONFIG, patchCoverage: { ...DEFAULT_CONFIG.patchCoverage, enabled: false } };
-  assert.deepEqual(compare(null, CURRENT, low, disabled).warnings, []);
-  const fine: PatchCoverage = { status: 'measured', coverable: 50, covered: 40, percentage: 80 };
-  assert.deepEqual(compare(null, CURRENT, fine, DEFAULT_CONFIG).warnings, []);
+test('a baseline round-trips, and coverage within the tolerance keeps the earlier value', () => {
+  const baseline = toBaseline(CURRENT, 'node-quality-gate 0.3.0');
+  assert.deepEqual(Object.keys(baseline), ['schemaVersion', 'tool', 'coverage', 'duplicatedFragments', 'oversized', 'ruleViolations'], 'nothing that changes on every run');
+  assert.deepEqual(parseBaseline(JSON.stringify(baseline), 'baseline'), baseline);
+  const held = (lines: number): number => toBaseline({ ...CURRENT, coverage: { lines, uncovered: 1 } }, 't', { previous: CURRENT, tolerance: 0.1 }).coverage.lines;
+  assert.equal(held(10.35), 10.42);
+  assert.equal(held(10.2), 10.2);
+  assert.equal(held(11), 11);
 });
 
-test('toBaseline and parseBaseline round-trip, and the schema version is enforced', () => {
-  const baseline = toBaseline(CURRENT, 'node-quality-gate 0.1.0');
-  assert.equal(baseline.schemaVersion, 1);
-  assert.deepEqual(Object.keys(baseline).slice(0, 2), ['schemaVersion', 'tool'], 'nothing that changes on every run');
-  const legacy = { ...baseline, generatedAt: '2026-10-03T12:00:00.000Z', commit: 'abc1234' };
-  assert.deepEqual(parseBaseline(legacy, 'baseline'), baseline, 'fields written by earlier copies are dropped');
-  assert.deepEqual(parseBaseline(JSON.parse(JSON.stringify(baseline)), 'baseline'), baseline);
-  assert.throws(() => parseBaseline({ ...baseline, schemaVersion: 2 }, 'baseline'), /schemaVersion 2/);
-  assert.throws(() => parseBaseline({ ...baseline, coverage: { lines: 'x' } }, 'baseline'), /coverage.lines is not a number/);
-});
-
-test('judge reports a baseline loosened by the change, as a warning or as a regression', () => {
-  const loosened: Metrics = { ...BASELINE, coverage: { ...BASELINE.coverage, lines: 5 }, violations: { qualityRules: 500, oversizedFiles: 19 } };
-  const evidence = { committed: loosened, base: BASELINE, current: loosened, patch: SKIPPED, unmeasured: [], untested: [], dependencies: [] };
-  const messages = [
-    'Baseline loosened: Lines coverage dropped from 7.16% to 5%',
-    'Baseline loosened: Quality rule violations increased from 483 to 500',
-  ];
-  assert.deepEqual(judge(evidence, DEFAULT_CONFIG), { regressions: [], warnings: messages, improvements: [] });
-  const blocking: Config = { ...DEFAULT_CONFIG, baseline: { loosening: 'block' } };
-  assert.deepEqual(judge(evidence, blocking).regressions, messages);
-  const better: Metrics = { ...CURRENT, oversized: BASELINE.oversized, ruleViolations: BASELINE.ruleViolations };
-  assert.deepEqual(judge({ ...evidence, committed: better, current: better }, blocking).regressions, [], 'raising the bar is not a loosening');
-  assert.deepEqual(judge({ ...evidence, base: null }, DEFAULT_CONFIG).warnings, [], 'no base baseline, nothing to say');
-});
-
-test('judge falls back to the base baseline when the change deletes the file', () => {
-  const worse: Metrics = { ...BASELINE, coverage: { ...BASELINE.coverage, lines: 5 } };
-  const verdict = judge({ committed: null, base: BASELINE, current: worse, patch: SKIPPED, unmeasured: [], untested: [], dependencies: [] }, DEFAULT_CONFIG);
-  assert.deepEqual(verdict.regressions, [
-    'Lines coverage dropped from 7.16% to 5%',
-    'The baseline file was removed in this change; compared with the one on the base branch',
-  ]);
-});
-
-test('holdTolerated keeps the baseline value of anything that got slightly worse', () => {
-  const drifted: Metrics = {
-    ...CURRENT,
-    coverage: { lines: 7.1, functions: 9.81, branches: 5.4 },
-    duplication: { percentage: 2.25, fragments: 90 },
+test('parseBaseline reads the 0.2 format and refuses what it does not know', () => {
+  const old = {
+    schemaVersion: 1,
+    tool: 'node-quality-gate 0.2.0',
+    coverage: { lines: 80, functions: 70, branches: 60 },
+    duplication: { percentage: 2.2, fragments: 95 },
+    violations: { qualityRules: 1, oversizedFiles: 0 },
+    oversized: {},
+    ruleViolations: { 'src/a.ts': { 'max-depth': 1 } },
   };
-  const held = holdTolerated(BASELINE, drifted);
-  assert.deepEqual(held.coverage, { lines: 7.16, functions: 9.81, branches: 5.48 });
-  assert.deepEqual(held.duplication, { percentage: 2.2, fragments: 90 });
-  assert.deepEqual(held.violations, CURRENT.violations);
-});
-
-test('unmeasuredWarning names the files and caps the list', () => {
-  assert.equal(unmeasuredWarning([]), null);
-  assert.match(unmeasuredWarning(['src/a.ts']) ?? '', /^1 changed file is missing from the coverage report.*: src\/a\.ts\. /);
-  const many = unmeasuredWarning(['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((name) => `src/${name}.ts`)) ?? '';
-  assert.match(many, /^7 changed files are missing .*src\/e\.ts and 2 more\. /);
-});
-
-test('untestedWarning and dependenciesWarning name what the change added', () => {
-  assert.equal(untestedWarning([]), null);
-  assert.equal(untestedWarning(['src/a.ts']), '1 new file has no line covered by a test: src/a.ts');
-  assert.equal(untestedWarning(['src/a.ts', 'src/b.ts']), '2 new files have no line covered by a test: src/a.ts, src/b.ts');
-  assert.equal(dependenciesWarning([]), null);
-  assert.equal(
-    dependenciesWarning([{ name: 'left-pad', version: '^1.3.0', section: 'dependencies' }]),
-    '1 new dependency in package.json: left-pad@^1.3.0 (dependencies). Confirm each one is needed and is the package you meant',
-  );
-  const many = ['a', 'b', 'c', 'd', 'e', 'f'].map((name) => ({ name, version: '1.0.0', section: 'peerDependencies' }));
-  assert.match(dependenciesWarning(many) ?? '', /^6 new dependencies in package\.json: a@1\.0\.0 \(peerDependencies\), .*e@1\.0\.0 \(peerDependencies\) and 1 more\./);
-});
-
-test('judge files untested files and new dependencies as warnings, or as regressions when configured', () => {
-  const evidence = {
-    committed: BASELINE,
-    base: BASELINE,
-    current: BASELINE,
-    patch: SKIPPED,
-    unmeasured: [],
-    untested: ['src/new.ts'],
-    dependencies: [{ name: 'left-pad', version: '^1.3.0', section: 'dependencies' }],
-  };
-  const messages = [
-    '1 new file has no line covered by a test: src/new.ts',
-    '1 new dependency in package.json: left-pad@^1.3.0 (dependencies). Confirm each one is needed and is the package you meant',
-  ];
-  assert.deepEqual(judge(evidence, DEFAULT_CONFIG), { regressions: [], warnings: messages, improvements: [] });
-  const blocking: Config = {
-    ...DEFAULT_CONFIG,
-    untestedFiles: { enabled: true, mode: 'block' },
-    newDependencies: { ...DEFAULT_CONFIG.newDependencies, mode: 'block' },
-  };
-  assert.deepEqual(judge(evidence, blocking), { regressions: messages, warnings: [], improvements: [] });
+  assert.deepEqual(parseBaseline(JSON.stringify(old), 'baseline'), {
+    schemaVersion: 1,
+    tool: 'node-quality-gate 0.2.0',
+    coverage: { lines: 80, uncovered: null },
+    duplicatedFragments: 95,
+    oversized: {},
+    ruleViolations: { 'src/a.ts': { 'max-depth': 1 } },
+  });
+  const read = (value: unknown) => () => parseBaseline(typeof value === 'string' ? value : JSON.stringify(value), 'baseline');
+  assert.throws(read({ ...old, schemaVersion: 3 }), /schemaVersion 3; this gate reads up to 2/);
+  assert.throws(read({ ...old, schemaVersion: 2 }), /coverage\.uncovered is not a number/);
+  assert.throws(read({ ...old, coverage: { lines: 'x' } }), /coverage\.lines is not a number/);
+  assert.throws(read('<<<<<<< HEAD'), /baseline is not a JSON object/);
 });

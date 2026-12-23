@@ -13,20 +13,23 @@
     "mode": "warn",
     "sections": ["dependencies", "optionalDependencies", "peerDependencies"]
   },
+  "tests": {
+    "enabled": true,
+    "only": "block",
+    "skipped": "warn",
+    "changed": "warn",
+    "files": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/__snapshots__/**", "**/test/**", "**/tests/**"]
+  },
+  "typeEscapes": { "enabled": true, "mode": "warn" },
+  "lockfile": { "enabled": true, "mode": "block" },
   "eslint": {
     "command": "npx eslint",
     "args": ["."],
-    "qualityRules": {
-      "complexity": 20,
-      "max-depth": 4,
-      "max-lines": 300,
-      "max-lines-per-function": 50,
-      "max-params": 3,
-      "max-nested-callbacks": 10
-    }
+    "qualityRules": { "complexity": 20, "max-lines-per-function": 50, "max-params": 3 },
+    "warnOnly": ["max-lines-per-function", "max-params"]
   },
-  "size": { "maxLines": 400, "maxBytes": 40000 },
-  "duplication": { "minLines": 10, "minTokens": 100, "tolerance": 0.1 },
-  "baseline": { "loosening": "warn" },
+  "size": { "mode": "block", "maxLines": 400, "maxBytes": 40000 },
+  "duplication": { "mode": "warn", "minLines": 10, "minTokens": 100 },
+  "baseline": { "loosening": "block" },
   "exclude": ["**/*.test.*", "**/*.spec.*", "**/*.d.ts", "**/__snapshots__/**"]
 }

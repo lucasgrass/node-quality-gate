@@ -1,221 +1,217 @@
 /**
- * The ratchet: `compare` lists every way the current metrics are worse (or better) than the
- * baseline; `parseBaseline`/`toBaseline` read and write quality-gate.baseline.json.
- * Pure functions only.
+ * The ratchet: `compare` lists every way a measurement is worse (or better) than a baseline,
+ * `align` makes the baseline speak only about the files the change touches, and
+ * `parseBaseline`/`toBaseline` read and write quality-gate.baseline.json. Pure functions only.
  */
-import type { Config, Mode } from './config.mts';
-import type {
-  Baseline,
-  CoverageKey,
-  CoverageMetrics,
-  DuplicationMetrics,
-  FileSize,
-  Metrics,
-  NewDependency,
-  PatchCoverage,
-  RuleCounts,
-  Verdict,
-} from './types.mts';
-import { COVERAGE_KEYS } from './types.mts';
-import { isRecord, pct, sortRecord } from './util.mts';
+import type { Config } from './config.mts';
+import { localPath, touchedFiles, type Change } from './diff.mts';
+import type { Baseline, DuplicatedBlock, FileSize, Finding, Metrics, RuleCounts } from './types.mts';
+import { isRecord, lineRanges, parseJson, pct, round2, shortList, sortRecord } from './util.mts';
 
-export const SCHEMA_VERSION = 1;
-const LIST_SHOWN = 5;
+export const SCHEMA_VERSION = 2;
 
-export function compare(baseline: Metrics | null, current: Metrics, patch: PatchCoverage, config: Config): Verdict {
-  const verdict: Verdict = { regressions: [], warnings: [], improvements: [] };
-  comparePatch(patch, config.patchCoverage, verdict);
-  if (!baseline) return verdict;
-  compareCoverage(baseline.coverage, current.coverage, config.coverage.tolerance, verdict);
-  compareDuplication(baseline.duplication, current.duplication, config.duplication.tolerance, verdict);
-  compareCount('Quality rule violations', baseline.violations.qualityRules, current.violations.qualityRules, verdict);
-  compareCount('Oversized files', baseline.violations.oversizedFiles, current.violations.oversizedFiles, verdict);
-  compareOversized(baseline.oversized, current.oversized, verdict);
-  compareRules(baseline.ruleViolations, current.ruleViolations, verdict);
-  return verdict;
+/** Where the numbers of a measurement come from, for the messages. */
+export type Where = {
+  /** Lines of each violation, per file and rule. */
+  violations: Record<string, Record<string, number[]>>;
+  /** The duplicated blocks to name: the ones on lines the change adds. */
+  copies: DuplicatedBlock[];
+};
+export type Comparison = { findings: Finding[]; improvements: string[] };
+type Pair = { before: Metrics; after: Metrics; config: Config; where: Where };
+
+export function compare(before: Metrics, after: Metrics, { config, where }: { config: Config; where: Where }): Comparison {
+  const pair: Pair = { before, after, config, where };
+  const result: Comparison = { findings: [], improvements: [] };
+  compareCoverage(pair, result);
+  for (const rule of Object.keys(config.eslint.qualityRules)) compareRule(rule, pair, result);
+  compareSizes(pair, result);
+  compareDuplication(pair, result);
+  return result;
 }
 
-export type Evidence = {
-  /** The baseline in the working tree, the one this change is held to. */
-  committed: Metrics | null;
-  /** The baseline on the base branch, when git can reach it. */
-  base: Metrics | null;
-  current: Metrics;
-  patch: PatchCoverage;
-  unmeasured: string[];
-  untested: string[];
-  dependencies: NewDependency[];
+/**
+ * Deleting covered code lowers the percentage without leaving anything untested, so a drop
+ * counts only when more lines are uncovered than before. A baseline written by 0.1 or 0.2
+ * does not have that number; there the percentage decides alone.
+ */
+function compareCoverage(pair: Pair, { findings, improvements }: Comparison): void {
+  const [before, after, { tolerance }] = [pair.before.coverage, pair.after.coverage, pair.config.coverage];
+  const change = `from ${pct(before.lines)} to ${pct(after.lines)}`;
+  const grew = before.uncovered === null || after.uncovered === null || after.uncovered > before.uncovered;
+  if (after.lines < before.lines - tolerance && grew) {
+    const lines = before.uncovered === null ? '' : `, and lines no test runs went from ${before.uncovered} to ${after.uncovered}`;
+    findings.push({ key: 'coverage', mode: 'block', text: `Lines coverage dropped ${change}${lines}`, fix: 'Test the uncovered lines of this change, or restore the tests it removed' });
+  } else if (after.lines > before.lines + tolerance) {
+    improvements.push(`Lines coverage improved ${change}`);
+  }
+}
+
+const HINTS: Record<string, string> = {
+  complexity: 'Split the function or remove branches until every piece is within the limit',
+  'max-lines-per-function': 'Move steps with a name of their own into functions',
+  'max-params': 'Pass related values as one object',
 };
 
-/** The full verdict of `check`: the ratchet itself plus what the change did to the baseline and to coverage reporting. */
-export function judge(evidence: Evidence, config: Config): Verdict {
-  const { committed, base, current, patch } = evidence;
-  const verdict = compare(committed ?? base, current, patch, config);
-  note(verdict, 'warn', unmeasuredWarning(evidence.unmeasured));
-  note(verdict, config.untestedFiles.mode, untestedWarning(evidence.untested));
-  note(verdict, config.newDependencies.mode, dependenciesWarning(evidence.dependencies));
-  if (base && committed) {
-    for (const item of baselineLoosening(base, committed, config)) note(verdict, config.baseline.loosening, item);
-  } else if (base) {
-    verdict.regressions.push('The baseline file was removed in this change; compared with the one on the base branch');
+/**
+ * A rule is worse when its total grows, or when a file the baseline knows has more of it.
+ * New and renamed-from-nowhere files count through the total only, so moving a function to
+ * a file of its own is free.
+ */
+function compareRule(rule: string, { before, after, config, where }: Pair, { findings, improvements }: Comparison): void {
+  const was = ruleTotal(before, rule);
+  const now = ruleTotal(after, rule);
+  const worse = Object.entries(after.ruleViolations).flatMap(([file, counts]) => {
+    const known = before.ruleViolations[file];
+    const [from, to] = [known?.[rule] ?? 0, counts[rule] ?? 0];
+    return to > from && (known || now > was) ? [`${file}:${lineRanges(where.violations[file]?.[rule] ?? [])} (${from} -> ${to})`] : [];
+  });
+  if (worse.length > 0) {
+    const limit = config.eslint.qualityRules[rule];
+    const label = limit === true ? rule : `${rule} (limit ${limit})`;
+    const mode = config.eslint.warnOnly.includes(rule) ? 'warn' : 'block';
+    const grew = now > was ? 'went from' : 'grew in one file while the total went from';
+    findings.push({ key: rule, mode, text: `${label} violations ${grew} ${was} to ${now}: ${shortList(worse, '; ')}`, fix: HINTS[rule] ?? 'Fix the code the rule points at' });
+  } else if (now < was) {
+    improvements.push(`${rule} violations decreased from ${was} to ${now}`);
   }
-  return verdict;
+}
+
+export function ruleTotal({ ruleViolations }: Metrics, rule: string): number {
+  return Object.values(ruleViolations).reduce((sum, counts) => sum + (counts[rule] ?? 0), 0);
+}
+
+function compareSizes({ before, after, config: { size: limits } }: Pair, { findings, improvements }: Comparison): void {
+  for (const [file, size] of Object.entries(after.oversized)) {
+    const previous = before.oversized[file];
+    const grown = previous ? (['lines', 'bytes'] as const).filter((unit) => size[unit] > previous[unit]) : [];
+    if (previous && grown.length === 0) continue;
+    const what = previous
+      ? `${file} grew from ${grown.map((unit) => `${previous[unit]} to ${size[unit]} ${unit}`).join(' and from ')} while already over the limit`
+      : `${file} has ${size.lines} lines and ${size.bytes} bytes, over the limit of ${limits.maxLines} lines or ${limits.maxBytes} bytes`;
+    findings.push({ key: `size of ${file}`, mode: limits.mode, text: what, fix: 'Move a responsibility to a file of its own' });
+  }
+  const [was, now] = [Object.keys(before.oversized).length, Object.keys(after.oversized).length];
+  if (now < was) improvements.push(`Oversized files decreased from ${was} to ${now}`);
+}
+
+function compareDuplication({ before, after, config, where }: Pair, { findings, improvements }: Comparison): void {
+  const [was, now] = [before.duplicatedFragments, after.duplicatedFragments];
+  if (now > was && where.copies.length > 0) {
+    const pairs = where.copies.map(({ copyOf, ...block }) => `${place(block)} repeats ${place(copyOf)}`);
+    const text = `Duplicated fragments went from ${was} to ${now}: ${shortList(pairs, '; ')}`;
+    findings.push({ key: 'duplication', mode: config.duplication.mode, text, fix: 'Use the existing code instead of the copy' });
+  } else if (now < was) {
+    improvements.push(`Duplicated fragments decreased from ${was} to ${now}`);
+  }
+}
+
+function place({ file, startLine, endLine }: { file: string; startLine: number; endLine: number }): string {
+  return `${file}:${startLine}-${endLine}`;
+}
+
+/** The blocks on lines the change adds, each pair once. Without a diff every block counts. */
+export function freshCopies(blocks: DuplicatedBlock[], change: Change | null): DuplicatedBlock[] {
+  const named = new Set<string>();
+  return blocks.filter((block) => {
+    const added = change === null || change.added.get(block.file)?.some((line) => line >= block.startLine && line <= block.endLine);
+    if (!added || named.has(place(block))) return false;
+    named.add(place(block.copyOf));
+    return true;
+  });
 }
 
 /**
- * What the baseline of this change allows that the one on the base branch did not. The gate
- * compares with the baseline committed in the branch, so without this a change could loosen
- * its own bar unnoticed.
+ * The baseline as it applies to this change. A file the change does not touch cannot have been
+ * made worse by it: when its numbers differ from the baseline the measurement changed (another
+ * version of the gate, other settings) or an earlier change went unrecorded, and either way it
+ * is not this author's to fix. With nothing changed (a run on the base branch itself) the
+ * baseline is taken as it is.
  */
-export function baselineLoosening(base: Metrics, branch: Metrics, config: Config): string[] {
-  const patch: PatchCoverage = { status: 'skipped', reason: 'baseline comparison' };
-  return compare(base, branch, patch, config).regressions.map((item) => `Baseline loosened: ${item}`);
+export function align(baseline: Baseline, current: Metrics, change: Change | null): Metrics {
+  const renamed = followRenames(baseline, change);
+  if (change === null || (change.files.length === 0 && baseline.schemaVersion === SCHEMA_VERSION)) return renamed;
+  const touched = touchedFiles(change);
+  const keep = <T,>(before: Record<string, T>, after: Record<string, T>): Record<string, T> => ({
+    ...Object.fromEntries(Object.entries(before).filter(([file]) => touched.has(file))),
+    ...Object.fromEntries(Object.entries(after).filter(([file]) => !touched.has(file))),
+  });
+  return {
+    ...baseline,
+    oversized: keep(renamed.oversized, current.oversized),
+    ruleViolations: keep(renamed.ruleViolations, current.ruleViolations),
+  };
+}
+
+/** The baseline with every file the change renames under its new name. */
+export function followRenames(baseline: Metrics, change: Change | null): Metrics {
+  const names = new Map<string | null, string | null>();
+  if (change) for (const { path, from } of change.files) if (from !== null && from !== path) names.set(localPath(change, from), localPath(change, path));
+  const move = <T,>(record: Record<string, T>): Record<string, T> =>
+    Object.fromEntries(Object.entries(record).map(([file, value]) => [names.get(file) ?? file, value]));
+  return { ...baseline, oversized: move(baseline.oversized), ruleViolations: move(baseline.ruleViolations) };
 }
 
 /**
- * Values that got worse by less than the tolerance keep their baseline value, so rewriting
- * the baseline cannot walk the bar down one tolerance at a time.
+ * What a baseline written in this change allows beyond both the base branch's and the code
+ * itself. Running `baseline` never produces that; editing the file by hand, or fixing the code
+ * after recording it, does. `slack` is how many uncovered lines the coverage tolerance is worth.
  */
-export function holdTolerated(previous: Metrics, current: Metrics): Metrics {
-  const coverage = { ...current.coverage };
-  for (const key of COVERAGE_KEYS) coverage[key] = Math.max(previous.coverage[key], current.coverage[key]);
-  const percentage = Math.min(previous.duplication.percentage, current.duplication.percentage);
-  return { ...current, coverage, duplication: { ...current.duplication, percentage } };
-}
-
-/** Changed source files missing from the coverage report: their lines count for nothing in patch coverage. */
-export function unmeasuredWarning(files: string[]): string | null {
-  if (files.length === 0) return null;
-  const subject = files.length === 1 ? '1 changed file is' : `${files.length} changed files are`;
-  return `${subject} missing from the coverage report, so the new lines were not measured: ${shortList(files)}. Add them to your test runner's coverage "include" if they contain code`;
-}
-
-/** New source files the coverage report lists without a single line hit. */
-export function untestedWarning(files: string[]): string | null {
-  if (files.length === 0) return null;
-  const subject = files.length === 1 ? '1 new file has' : `${files.length} new files have`;
-  return `${subject} no line covered by a test: ${shortList(files)}`;
-}
-
-/** Dependencies the change adds to package.json: each one is code nobody in the repository wrote or reviewed. */
-export function dependenciesWarning(added: NewDependency[]): string | null {
-  if (added.length === 0) return null;
-  const subject = added.length === 1 ? '1 new dependency' : `${added.length} new dependencies`;
-  const names = added.map(({ name, version, section }) => `${name}@${version} (${section})`);
-  return `${subject} in package.json: ${shortList(names)}. Confirm each one is needed and is the package you meant`;
-}
-
-function shortList(items: string[]): string {
-  const hidden = items.length > LIST_SHOWN ? ` and ${items.length - LIST_SHOWN} more` : '';
-  return `${items.slice(0, LIST_SHOWN).join(', ')}${hidden}`;
-}
-
-/** Files a finding where its mode says: a warning, or a regression that fails the gate. */
-function note(verdict: Verdict, mode: Mode, message: string | null): void {
-  if (message !== null) (mode === 'block' ? verdict.regressions : verdict.warnings).push(message);
-}
-
-function comparePatch(patch: PatchCoverage, options: Config['patchCoverage'], verdict: Verdict): void {
-  if (!options.enabled || patch.status === 'skipped' || patch.percentage >= options.threshold) return;
-  const message =
-    `Patch coverage ${pct(patch.percentage)} is below the minimum of ${pct(options.threshold)} ` +
-    `(${patch.covered} of ${patch.coverable} changed lines covered)`;
-  note(verdict, options.mode, message);
-}
-
-function compareCoverage(before: CoverageMetrics, after: CoverageMetrics, tolerance: number, verdict: Verdict): void {
-  for (const key of COVERAGE_KEYS) {
-    if (after[key] < before[key] - tolerance) {
-      verdict.regressions.push(`${label(key)} coverage dropped from ${pct(before[key])} to ${pct(after[key])}`);
-    } else if (after[key] > before[key] + tolerance) {
-      verdict.improvements.push(`${label(key)} coverage improved from ${pct(before[key])} to ${pct(after[key])}`);
-    }
+export function excess(proposed: Metrics, { base, measured }: { base: Metrics; measured: Metrics }, { tolerance, slack }: { tolerance: number; slack: number }): string[] {
+  const found: string[] = [];
+  const check = (name: string, allowed: number, limit: number): void => {
+    if (allowed > limit) found.push(`${name}: ${allowed}, where ${limit} is enough`);
+  };
+  // Coverage differs a little between machines. The allowance is on the code's number and not on the baseline's, or it would add up.
+  if (proposed.coverage.lines < Math.min(base.coverage.lines, measured.coverage.lines - tolerance)) {
+    found.push(`lines coverage: ${pct(proposed.coverage.lines)}, where the code has ${pct(measured.coverage.lines)}`);
   }
-}
-
-function compareDuplication(
-  before: DuplicationMetrics,
-  after: DuplicationMetrics,
-  tolerance: number,
-  verdict: Verdict,
-): void {
-  if (after.percentage > before.percentage + tolerance) {
-    verdict.regressions.push(`Duplication rose from ${pct(before.percentage)} to ${pct(after.percentage)}`);
-  } else if (after.percentage < before.percentage - tolerance) {
-    verdict.improvements.push(`Duplication fell from ${pct(before.percentage)} to ${pct(after.percentage)}`);
+  check('uncovered lines', proposed.coverage.uncovered ?? 0, Math.max(base.coverage.uncovered ?? 0, (measured.coverage.uncovered ?? 0) + slack));
+  check('duplicated fragments', proposed.duplicatedFragments, Math.max(base.duplicatedFragments, measured.duplicatedFragments));
+  const most = (read: (metrics: Metrics) => number | undefined): number => Math.max(read(base) ?? 0, read(measured) ?? 0);
+  for (const [file, size] of Object.entries(proposed.oversized)) {
+    for (const unit of ['lines', 'bytes'] as const) check(`${unit} in ${file}`, size[unit], most(({ oversized }) => oversized[file]?.[unit]));
   }
-  compareCount('Duplicated fragments', before.fragments, after.fragments, verdict);
-}
-
-function compareCount(name: string, before: number, after: number, verdict: Verdict): void {
-  if (after > before) verdict.regressions.push(`${name} increased from ${before} to ${after}`);
-  else if (after < before) verdict.improvements.push(`${name} decreased from ${before} to ${after}`);
-}
-
-function compareOversized(before: Record<string, FileSize>, after: Record<string, FileSize>, verdict: Verdict): void {
-  for (const [file, size] of Object.entries(after)) {
-    const previous = before[file];
-    if (!previous) {
-      verdict.regressions.push(`${file} crossed the limit with ${size.lines} lines and ${size.bytes} bytes`);
-      continue;
-    }
-    for (const unit of ['lines', 'bytes'] as const) {
-      if (size[unit] > previous[unit]) {
-        verdict.regressions.push(
-          `${file} grew from ${previous[unit]} to ${size[unit]} ${unit} while already over the limit`,
-        );
-      }
-    }
+  for (const [file, counts] of Object.entries(proposed.ruleViolations)) {
+    for (const [rule, count] of Object.entries(counts)) check(`${rule} violations in ${file}`, count, most(({ ruleViolations }) => ruleViolations[file]?.[rule]));
   }
-}
-
-/** Per file and rule, only for files the baseline knows: new or renamed files count through the total. */
-function compareRules(before: Record<string, RuleCounts>, after: Record<string, RuleCounts>, verdict: Verdict): void {
-  for (const [file, counts] of Object.entries(after)) {
-    const previousCounts = before[file];
-    if (!previousCounts) continue;
-    for (const [rule, count] of Object.entries(counts)) {
-      const previous = previousCounts[rule] ?? 0;
-      if (count > previous) {
-        verdict.regressions.push(`${rule} violations increased in ${file} (${previous} -> ${count})`);
-      }
-    }
-  }
-}
-
-function label(key: CoverageKey): string {
-  return key.charAt(0).toUpperCase() + key.slice(1);
+  return found;
 }
 
 // --- Baseline file -----------------------------------------------------------
 
-export function toBaseline(metrics: Metrics, tool: string): Baseline {
+/**
+ * The baseline to write. Coverage that is lower than the previous one by less than the
+ * tolerance keeps the previous value, so rewriting the file cannot walk the bar down.
+ */
+export function toBaseline(metrics: Metrics, tool: string, held: { previous: Metrics | null; tolerance: number } = { previous: null, tolerance: 0 }): Baseline {
+  const previous = held.previous?.coverage.lines ?? 0;
+  const { lines, uncovered } = metrics.coverage;
   return {
     schemaVersion: SCHEMA_VERSION,
     tool,
-    coverage: metrics.coverage,
-    duplication: metrics.duplication,
-    violations: metrics.violations,
+    coverage: { lines: previous > lines && previous - lines <= held.tolerance + 1e-9 ? previous : round2(lines), uncovered },
+    duplicatedFragments: metrics.duplicatedFragments,
     oversized: sortRecord(metrics.oversized),
     ruleViolations: sortRecord(metrics.ruleViolations),
   };
 }
 
-/** Validates a baseline read from disk; a wrong schema version asks for a new baseline. */
-export function parseBaseline(value: unknown, source: string): Baseline {
+/** Validates a baseline read from disk or from git. Format 1, of versions 0.1 and 0.2, is still read. */
+export function parseBaseline(text: string, source: string): Baseline {
+  const value = parseJson(text);
   if (!isRecord(value)) throw new Error(`${source} is not a JSON object`);
-  if (value.schemaVersion !== SCHEMA_VERSION) {
-    throw new Error(`${source} has schemaVersion ${String(value.schemaVersion)}; this gate expects ${SCHEMA_VERSION}. Run the baseline command again.`);
+  const { schemaVersion } = value;
+  if (schemaVersion !== 1 && schemaVersion !== 2) {
+    throw new Error(`${source} has schemaVersion ${String(schemaVersion)}; this gate reads up to ${SCHEMA_VERSION}. Upgrade the gate, or run the baseline command again.`);
   }
-  const coverage = numbers(value.coverage, `${source}: coverage`, COVERAGE_KEYS);
-  const duplication = numbers(value.duplication, `${source}: duplication`, ['percentage', 'fragments']);
-  const violations = numbers(value.violations, `${source}: violations`, ['qualityRules', 'oversizedFiles']);
+  const coverage = numbers(value.coverage, `${source}: coverage`, schemaVersion === 1 ? ['lines'] : ['lines', 'uncovered']);
+  const fragments = schemaVersion === 1 ? numbers(value.duplication, `${source}: duplication`, ['fragments']).fragments : numbers(value, source, ['duplicatedFragments']).duplicatedFragments;
   return {
-    schemaVersion: SCHEMA_VERSION,
+    schemaVersion,
     tool: typeof value.tool === 'string' ? value.tool : 'unknown',
-    coverage: { lines: coverage.lines ?? 0, functions: coverage.functions ?? 0, branches: coverage.branches ?? 0 },
-    duplication: { percentage: duplication.percentage ?? 0, fragments: duplication.fragments ?? 0 },
-    violations: { qualityRules: violations.qualityRules ?? 0, oversizedFiles: violations.oversizedFiles ?? 0 },
+    coverage: { lines: coverage.lines ?? 0, uncovered: coverage.uncovered ?? null },
+    duplicatedFragments: fragments ?? 0,
     oversized: parseSizes(value.oversized, source),
     ruleViolations: parseRules(value.ruleViolations, source),
   };

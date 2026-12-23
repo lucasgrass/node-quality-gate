@@ -9,6 +9,7 @@ import {
   globToRegExp,
   oversizedFiles,
   parseEslintJson,
+  type LintMessage,
 } from '../template/scripts/quality-gate/lint.mts';
 
 test('globToRegExp supports **, * and ? on POSIX paths', () => {
@@ -33,47 +34,49 @@ test('globToRegExp supports **, * and ? on POSIX paths', () => {
   assert.equal(excluded('src/a.ts'), false);
 });
 
-test('parseEslintJson lists every linted file and keeps only messages with a rule', () => {
+test('parseEslintJson lists the linted files, without the ones it could not parse, and messages with a rule', () => {
   const json = JSON.stringify([
     {
       filePath: '/repo/src/a.ts',
       messages: [
-        { ruleId: 'max-depth', severity: 1 },
-        { ruleId: null, severity: 2, message: 'Parsing error' },
-        { ruleId: 'complexity', severity: 2 },
+        { ruleId: 'max-depth', severity: 1, line: 3 },
+        { ruleId: null, severity: 1, message: 'File ignored by default' },
+        { ruleId: 'complexity', severity: 2, line: 12 },
       ],
       suppressedMessages: [{ ruleId: 'max-depth', severity: 1, suppressions: [{ kind: 'file' }] }],
     },
     { filePath: '/repo/src/clean.ts', messages: [] },
+    { filePath: '/repo/src/broken.ts', messages: [{ ruleId: null, fatal: true, severity: 2, message: 'Parsing error' }] },
   ]);
   assert.deepEqual(parseEslintJson(json, '/repo'), {
     files: ['src/a.ts', 'src/clean.ts'],
     messages: [
-      { file: 'src/a.ts', rule: 'max-depth', severity: 1 },
-      { file: 'src/a.ts', rule: 'complexity', severity: 2 },
+      { file: 'src/a.ts', rule: 'max-depth', line: 3 },
+      { file: 'src/a.ts', rule: 'complexity', line: 12 },
     ],
   });
 });
 
-test('countViolations counts quality rules per file and rule, sorted, skipping excluded files', () => {
+test('countViolations counts quality rules per file and rule, sorted, in the source files only', () => {
+  const at = (file: string, rule: string, line: number): LintMessage => ({ file, rule, line });
   const messages = [
-    { file: 'src/b.ts', rule: 'max-depth', severity: 1 as const },
-    { file: 'src/a.ts', rule: 'max-params', severity: 1 as const },
-    { file: 'src/a.ts', rule: 'complexity', severity: 1 as const },
-    { file: 'src/a.ts', rule: 'complexity', severity: 1 as const },
-    { file: 'src/a.ts', rule: 'no-unused-vars', severity: 2 as const },
-    { file: 'src/a.test.ts', rule: 'complexity', severity: 1 as const },
+    at('src/b.ts', 'max-depth', 1),
+    at('src/a.ts', 'max-params', 2),
+    at('src/a.ts', 'complexity', 3),
+    at('src/a.ts', 'complexity', 9),
+    at('src/a.ts', 'no-unused-vars', 4),
+    at('src/a.test.ts', 'complexity', 5),
   ];
-  const result = countViolations(messages, ['complexity', 'max-depth', 'max-params'], excluder(['**/*.test.*']));
-  assert.equal(result.total, 4);
+  const result = countViolations(messages, ['complexity', 'max-depth', 'max-params'], new Set(['src/a.ts', 'src/b.ts']));
   assert.deepEqual(Object.keys(result.perFile), ['src/a.ts', 'src/b.ts']);
   assert.deepEqual(Object.keys(result.perFile['src/a.ts'] ?? {}), ['complexity', 'max-params']);
   assert.deepEqual(result.perFile['src/a.ts'], { complexity: 2, 'max-params': 1 });
+  assert.deepEqual(result.lines['src/a.ts'], { 'max-params': [2], complexity: [3, 9] });
 });
 
-test('eslintArgs injects every quality rule as a warning', () => {
+test('eslintArgs injects every quality rule as a warning and turns inline config off', () => {
   const args = eslintArgs(
-    { command: 'npx eslint', args: ['src', 'test'], qualityRules: { complexity: 20, 'no-eval': true } },
+    { command: 'npx eslint', args: ['src', 'test'], qualityRules: { complexity: 20, 'no-eval': true }, warnOnly: [] },
     'reports/eslint.json',
   );
   assert.deepEqual(args, [
@@ -84,6 +87,8 @@ test('eslintArgs injects every quality rule as a warning', () => {
     '--output-file',
     'reports/eslint.json',
     '--no-warn-ignored',
+    '--no-inline-config',
+    '--no-error-on-unmatched-pattern',
     '--rule',
     'complexity: [1, 20]',
     '--rule',

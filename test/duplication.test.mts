@@ -44,14 +44,17 @@ test('detectDuplication finds a block copied between files and merges overlappin
     ['src/b.ts', `export const b = 2;\n  ${block('v').split('\n').join('\n  // note\n  ')}\nexport const end = 3;\n`],
   ]);
   const result = detectDuplication(sources, { minLines: 5, minTokens: 10 });
-  assert.equal(result.fragments, 2);
-  assert.deepEqual(result.blocks, [
-    { file: 'src/a.ts', startLine: 2, endLine: 13 },
-    { file: 'src/b.ts', startLine: 2, endLine: 24 },
-  ]);
-  assert.equal(result.duplicatedLines, 12 + 23);
-  assert.equal(result.totalLines, 13 + 25);
-  assert.equal(result.percentage, Math.round(((12 + 23) / (13 + 25)) * 10000) / 100);
+  const a = { file: 'src/a.ts', startLine: 2, endLine: 13 };
+  const b = { file: 'src/b.ts', startLine: 2, endLine: 24 };
+  assert.deepEqual(result, [{ ...a, copyOf: b }, { ...b, copyOf: a }]);
+});
+
+test('detectDuplication points a copy inside one file at the other place', () => {
+  const source = `${block('v')}\nconst between = 1;\n${block('v')}\n`;
+  const result = detectDuplication(new Map([['src/a.ts', source]]), { minLines: 5, minTokens: 10 });
+  const first = { file: 'src/a.ts', startLine: 1, endLine: 12 };
+  const second = { file: 'src/a.ts', startLine: 14, endLine: 25 };
+  assert.deepEqual(result, [{ ...first, copyOf: second }, { ...second, copyOf: first }]);
 });
 
 test('detectDuplication respects the token threshold and reports nothing for distinct code', () => {
@@ -60,17 +63,11 @@ test('detectDuplication respects the token threshold and reports nothing for dis
     ['src/b.ts', block('v')],
     ['src/c.ts', block('w')],
   ]);
-  assert.equal(detectDuplication(sources, { minLines: 5, minTokens: 1000 }).fragments, 0);
-  assert.equal(detectDuplication(new Map([['src/c.ts', block('w')]]), { minLines: 5, minTokens: 10 }).fragments, 0);
-  assert.equal(detectDuplication(sources, { minLines: 5, minTokens: 10 }).fragments, 2);
+  assert.equal(detectDuplication(sources, { minLines: 5, minTokens: 1000 }).length, 0);
+  assert.equal(detectDuplication(new Map([['src/c.ts', block('w')]]), { minLines: 5, minTokens: 10 }).length, 0);
+  assert.equal(detectDuplication(sources, { minLines: 5, minTokens: 10 }).length, 2);
 });
 
 test('detectDuplication handles empty input', () => {
-  assert.deepEqual(detectDuplication(new Map(), { minLines: 10, minTokens: 100 }), {
-    percentage: 0,
-    fragments: 0,
-    duplicatedLines: 0,
-    totalLines: 0,
-    blocks: [],
-  });
+  assert.deepEqual(detectDuplication(new Map(), { minLines: 10, minTokens: 100 }), []);
 });

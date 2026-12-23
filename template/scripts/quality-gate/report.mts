@@ -1,11 +1,23 @@
 /** Markdown report (PR comment and job summary) and GitHub Actions annotations. */
 import type { Config } from './config.mts';
+import { ruleTotal } from './ratchet.mts';
 import type { PatchCoverage, Report } from './types.mts';
-import { COVERAGE_KEYS } from './types.mts';
 import { pct } from './util.mts';
 
 export const MARKER = '<!-- node-quality-gate -->';
 const ANNOTATION_LIMIT = 10;
+/** Uncovered lines listed under the patch coverage; the JSON report has all of them. */
+const LINES_SHOWN = 15;
+
+const HOW_TO_FIX = [
+  'A fix changes the code and leaves the check as it is.',
+  'To accept a worse number on purpose, run `node scripts/quality-gate/cli.mts baseline --allow-regression`, commit the file',
+  'and say why in the pull request: someone who may approve the exception has to merge it.',
+].join(' ');
+const NOT_CHECKED = [
+  'Not checked here: whether the change does what was asked and nothing else,',
+  'and whether it repeats something the repository already has under another shape.',
+].join(' ');
 
 type Formatter = (value: number) => string;
 const count: Formatter = (value) => String(value);
@@ -13,14 +25,18 @@ const count: Formatter = (value) => String(value);
 export function renderMarkdown(report: Report, config: Config): string {
   const sections = [
     title(report),
-    `Baseline: ${report.baselineSource}`,
-    coverageSection(report, config),
-    duplicationSection(report),
-    violationsSection(report),
+    checkChanges(report.checkChanges),
+    `Judged with ${report.judgedBy}.`,
+    metricsTable(report, config),
+    patchLine(report.patchCoverage, config.patchCoverage),
+    uncovered(report.uncoveredLines),
     list('Regressions', report.regressions),
+    report.regressions.length > 0 ? HOW_TO_FIX : '',
     list('Warnings', report.warnings),
-    improvements(report),
-    `<sub>${report.tool}</sub>\n${MARKER}`,
+    list('Improvements', report.improvements),
+    report.unlocked ? 'Run `node scripts/quality-gate/cli.mts baseline` and commit the file to lock them in.' : '',
+    list('Notes', report.notes),
+    `<sub>${NOT_CHECKED}<br>${report.tool}</sub>\n${MARKER}`,
   ];
   return `${sections.filter((section) => section !== '').join('\n\n')}\n`;
 }
@@ -30,13 +46,21 @@ function title({ status, regressions }: Report): string {
   return `## Quality gate ❌ ${regressions.length} regression${regressions.length === 1 ? '' : 's'}`;
 }
 
-function coverageSection(report: Report, config: Config): string {
-  const rows = COVERAGE_KEYS.map((key) =>
-    row(key.charAt(0).toUpperCase() + key.slice(1), report.baseline?.coverage[key], report.current.coverage[key], pct),
-  );
-  return ['### Coverage', table(rows), patchLine(report.patchCoverage, config.patchCoverage)]
-    .filter((part) => part !== '')
-    .join('\n\n');
+function checkChanges(changes: string[]): string {
+  if (changes.length === 0) return '';
+  return ['> [!WARNING]', '> **This pull request changes how it is checked.** Review these first:', '>', ...changes.map((change) => `> - ${change}`)].join('\n');
+}
+
+function metricsTable({ baseline, current }: Report, config: Config): string {
+  const before = baseline ?? undefined;
+  const rows = [
+    row('Lines coverage', before?.coverage.lines, current.coverage.lines, pct),
+    row('Uncovered lines', before?.coverage.uncovered ?? undefined, current.coverage.uncovered ?? 0, count),
+    ...Object.keys(config.eslint.qualityRules).map((rule) => row(`\`${rule}\` violations`, before && ruleTotal(before, rule), ruleTotal(current, rule), count)),
+    row('Oversized files', before && Object.keys(before.oversized).length, Object.keys(current.oversized).length, count),
+    row('Duplicated fragments', before?.duplicatedFragments, current.duplicatedFragments, count),
+  ];
+  return ['| Metric | Baseline | Current | Δ |', '|---|---:|---:|---:|', ...rows.map((cells) => `| ${cells.join(' | ')} |`)].join('\n');
 }
 
 function patchLine(patch: PatchCoverage, options: Config['patchCoverage']): string {
@@ -46,34 +70,16 @@ function patchLine(patch: PatchCoverage, options: Config['patchCoverage']): stri
   return `Patch coverage: **${pct(patch.percentage)}** of ${patch.coverable} changed lines (minimum ${pct(options.threshold)}, ${mode}).`;
 }
 
-function duplicationSection({ baseline, current }: Report): string {
-  const rows = [
-    row('Percentage', baseline?.duplication.percentage, current.duplication.percentage, pct),
-    row('Fragments', baseline?.duplication.fragments, current.duplication.fragments, count),
-  ];
-  return `### Duplication\n\n${table(rows)}`;
-}
-
-function violationsSection({ baseline, current }: Report): string {
-  const rows = [
-    row('Quality rule violations', baseline?.violations.qualityRules, current.violations.qualityRules, count),
-    row('Oversized files', baseline?.violations.oversizedFiles, current.violations.oversizedFiles, count),
-  ];
-  return `### Violations\n\n${table(rows)}`;
+/** Changed lines no test runs; listed even when the percentage passes, since each one is code nobody executed. */
+function uncovered(lines: string[]): string {
+  if (lines.length === 0) return '';
+  const hidden = lines.length > LINES_SHOWN ? [`- and ${lines.length - LINES_SHOWN} more files, in \`reports/quality-gate.json\``] : [];
+  return ['Changed lines no test runs:', '', ...lines.slice(0, LINES_SHOWN).map((line) => `- \`${line}\``), ...hidden].join('\n');
 }
 
 function list(heading: string, items: string[]): string {
   if (items.length === 0) return '';
   return `### ${heading}\n\n${items.map((item) => `- ${item}`).join('\n')}`;
-}
-
-function improvements(report: Report): string {
-  if (report.improvements.length === 0) return '';
-  return `${list('Improvements', report.improvements)}\n\nRun \`node scripts/quality-gate/cli.mts baseline\` to lock them in.`;
-}
-
-function table(rows: string[][]): string {
-  return ['| Metric | Baseline | Current | Δ |', '|---|---:|---:|---:|', ...rows.map((cells) => `| ${cells.join(' | ')} |`)].join('\n');
 }
 
 function row(name: string, before: number | undefined, after: number, format: Formatter): string[] {
@@ -88,8 +94,9 @@ function delta(difference: number, format: Formatter): string {
 
 /** Workflow commands for the Actions log, within GitHub's limit of 10 per level and step. */
 export function annotations(report: Report): string[] {
-  const lines = [...limited('error', report.regressions), ...limited('warning', report.warnings)];
-  if (report.improvements.length > 0) {
+  const warnings = [...(report.checkChanges.length > 0 ? [`This pull request changes how it is checked: ${report.checkChanges.join('; ')}`] : []), ...report.warnings];
+  const lines = [...limited('error', report.regressions), ...limited('warning', warnings)];
+  if (report.unlocked && report.improvements.length > 0) {
     const plural = report.improvements.length === 1 ? 'metric' : 'metrics';
     lines.push(command('notice', `${report.improvements.length} ${plural} improved; run the baseline command to lock them in.`));
   }

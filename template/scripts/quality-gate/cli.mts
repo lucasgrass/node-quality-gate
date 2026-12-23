@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * node-quality-gate v0.2.0 — https://github.com/lucasgrass/node-quality-gate
+ * node-quality-gate v0.3.0 — https://github.com/lucasgrass/node-quality-gate
  *
- * A ratchet: compares the repository with a committed baseline and fails when anything
- * gets worse. Measures coverage (lcov), coverage of the changed lines, lint quality-rule
- * violations, oversized files and duplicated code.
+ * A ratchet: compares a change with the baseline of the branch it targets, by that branch's
+ * rules, and fails when something gets worse. Measures coverage (lcov), lint quality-rule
+ * violations, file sizes and duplicated code, and looks for what a change does to pass
+ * without being better: skipped tests, type escapes, silenced rules, looser settings.
  *
  *   node scripts/quality-gate/cli.mts check
  *   node scripts/quality-gate/cli.mts baseline
@@ -19,18 +20,15 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-import { BASELINE_PATH, CONFIG_PATH, REPORT_DIR, loadConfig, type Config } from './config.mts';
-import { measureChanges, type Changes } from './changes.mts';
-import { coverageTotals, parseLcov } from './coverage.mts';
-import { detectDuplication } from './duplication.mts';
-import { countViolations, excluder, oversizedFiles, readSources, runEslint } from './lint.mts';
-import { compare, holdTolerated, judge, parseBaseline, toBaseline } from './ratchet.mts';
+import { BASELINE_PATH, CONFIG_PATH, REPORT_DIR, parseConfig, type Config } from './config.mts';
+import { baseRef, evaluate, readBaseline, type Evaluation } from './evaluate.mts';
+import { toBaseline } from './ratchet.mts';
 import { annotations, renderMarkdown, truncate } from './report.mts';
-import type { Baseline, DuplicatedBlock, Metrics, Report } from './types.mts';
+import type { Report } from './types.mts';
 import { upgrade } from './upgrade.mts';
-import { git, toRepoPath } from './util.mts';
+import { git } from './util.mts';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 const TOOL = `node-quality-gate ${VERSION}`;
 const MIN_NODE = [22, 18] as const;
 const STEP_SUMMARY_LIMIT = 1_000_000;
@@ -40,14 +38,14 @@ const HELP = `${TOOL}
 Usage: node scripts/quality-gate/cli.mts <command> [options]
 
 Commands
-  check      Measure, compare with ${BASELINE_PATH}, write ${REPORT_DIR}/ (exit 1 on regressions)
+  check      Compare the change with the base branch, write ${REPORT_DIR}/ (exit 1 on regressions)
   baseline   Write ${BASELINE_PATH} from the current state (refuses to loosen it without --allow-regression)
   doctor     Check Node, config, coverage report, ESLint and git before the first run
   upgrade    Replace scripts/quality-gate/ with the latest release of the template, from GitHub
 
 Options
   --config <path>      Config file (default ${CONFIG_PATH}; defaults apply when it is missing)
-  --base <ref>         Base branch, for patch coverage and the baseline comparison
+  --base <ref>         Branch the change targets: its config and baseline judge the change
                        (default: GITHUB_BASE_REF or patchCoverage.baseRef)
   --allow-regression   Let "baseline" record values worse than the current baseline
   --to <version>       Version "upgrade" installs (default: the latest release)
@@ -57,7 +55,6 @@ Options
 Exit codes: 0 ok, 1 regressions, 2 usage or environment error`;
 
 type Flags = { config: string; base: string | undefined; allowRegression: boolean };
-type Measurement = Changes & { metrics: Metrics; blocks: DuplicatedBlock[] };
 
 export function main(argv: string[], cwd: string): number | Promise<number> {
   const { positionals, values } = parseArgs({
@@ -94,52 +91,57 @@ function print(text: string, code = 0): number {
 // --- Commands ----------------------------------------------------------------
 
 function check(flags: Flags, cwd: string): number {
-  const config = loadConfig(flags.config, cwd);
-  const { metrics, blocks, patch, unmeasured, untested, dependencies } = measure(config, flags.base, cwd);
-  const committed = readBaseline(cwd);
-  const base = readBaseBaseline(flags.base ?? baseRef(config), cwd);
-  const previous = committed ?? base;
-  const verdict = judge({ committed, base, current: metrics, patch, unmeasured, untested, dependencies }, config);
-  const report: Report = {
-    ...verdict,
-    tool: TOOL,
-    status: verdict.regressions.length === 0 ? 'pass' : 'fail',
-    generatedAt: new Date().toISOString(),
-    baselineSource: baselineSource(committed, base, cwd),
-    baseline: previous,
-    current: metrics,
-    patchCoverage: patch,
-    unmeasuredFiles: unmeasured,
-    untestedFiles: untested,
-    newDependencies: dependencies,
-    duplicatedBlocks: blocks,
-  };
-  const markdown = renderMarkdown(report, config);
+  const evaluation = evaluate(flags, cwd);
+  const report = toReport(evaluation);
+  const markdown = renderMarkdown(report, evaluation.config);
   mkdirSync(resolve(cwd, REPORT_DIR), { recursive: true });
   writeFileSync(resolve(cwd, REPORT_DIR, 'quality-gate.json'), `${JSON.stringify(report, null, 2)}\n`);
   writeFileSync(resolve(cwd, REPORT_DIR, 'quality-gate.md'), markdown);
   console.log(markdown);
   publish(report, markdown);
-  if (!previous) console.log(`No ${BASELINE_PATH} yet: nothing to compare. Run "baseline" and commit the file.`);
+  if (!evaluation.previous) console.log(`No ${BASELINE_PATH} yet: nothing to compare. Run "baseline" and commit the file.`);
   return report.status === 'pass' ? 0 : 1;
 }
 
+function toReport({ findings, comparison, measured, changes, ...rest }: Evaluation): Report {
+  const texts = (mode: string): string[] => findings.filter((item) => item.mode === mode).map(({ text, fix }) => (fix === '' ? text : `${text}. ${fix}`));
+  const regressions = texts('block');
+  return {
+    tool: TOOL,
+    status: regressions.length === 0 ? 'pass' : 'fail',
+    generatedAt: new Date().toISOString(),
+    judgedBy: rest.judgedBy,
+    checkChanges: rest.checkChanges,
+    regressions,
+    warnings: texts('warn'),
+    improvements: comparison.improvements,
+    unlocked: rest.unlocked,
+    notes: rest.notes,
+    baseline: rest.baseline,
+    current: measured.metrics,
+    patchCoverage: changes.patch,
+    uncoveredLines: changes.uncoveredLines,
+    unmeasuredFiles: changes.unmeasured,
+    untestedFiles: changes.untested,
+    unlintedFiles: measured.unlinted,
+    newDependencies: changes.dependencies,
+    duplicatedBlocks: measured.blocks,
+  };
+}
+
+/** Refuses what would not pass `check` without an exception, and otherwise writes the numbers this change's config gives. */
 function baseline(flags: Flags, cwd: string): number {
-  const config = loadConfig(flags.config, cwd);
-  const { metrics } = measure(config, flags.base, cwd);
-  const previous = readBaseline(cwd);
-  if (previous) {
-    const verdict = compare(previous, metrics, { status: 'skipped', reason: 'baseline' }, config);
-    if (verdict.regressions.length > 0 && !flags.allowRegression) {
-      console.error(`Refusing to loosen ${BASELINE_PATH}:\n${verdict.regressions.map((item) => `  - ${item}`).join('\n')}`);
-      console.error('Fix the regressions, or pass --allow-regression to record them on purpose.');
-      return 1;
-    }
-    for (const item of verdict.improvements) console.log(`  + ${item}`);
+  const { config, comparison, previous, proposed } = evaluate({ ...flags, rewrite: true }, cwd);
+  const worse = comparison.findings.filter(({ mode }) => mode === 'block');
+  if (worse.length > 0 && !flags.allowRegression) {
+    console.error(`Refusing to loosen ${BASELINE_PATH}:\n${worse.map(({ text }) => `  - ${text}`).join('\n')}`);
+    console.error('Fix the regressions, or pass --allow-regression to record them on purpose.');
+    return 1;
   }
-  // Without --allow-regression anything still worse is inside the tolerance: keep the old value.
-  const held = previous && !flags.allowRegression ? holdTolerated(previous, metrics) : metrics;
-  writeFileSync(resolve(cwd, BASELINE_PATH), `${JSON.stringify(toBaseline(held, TOOL), null, 2)}\n`);
+  for (const item of comparison.improvements) console.log(`  + ${item}`);
+  // Without --allow-regression a lower coverage is inside the tolerance: keep the old value.
+  const tolerance = flags.allowRegression ? 0 : config.coverage.tolerance;
+  writeFileSync(resolve(cwd, BASELINE_PATH), `${JSON.stringify(toBaseline(proposed.metrics, TOOL, { previous, tolerance }), null, 2)}\n`);
   console.log(`Baseline written to ${BASELINE_PATH}. Commit it with your change.`);
   return 0;
 }
@@ -151,7 +153,8 @@ function doctor(flags: Flags, cwd: string): number {
   checks.push(['Node', nodeOk, `${process.versions.node} (needs ${MIN_NODE.join('.')}+ to run TypeScript natively)`]);
   let config: Config | null = null;
   try {
-    config = loadConfig(flags.config, cwd);
+    const file = resolve(cwd, flags.config);
+    config = parseConfig(existsSync(file) ? readFileSync(file, 'utf8') : null, flags.config);
     checks.push(['Config', true, existsSync(resolve(cwd, flags.config)) ? flags.config : `${flags.config} not found, using defaults`]);
   } catch (error) {
     checks.push(['Config', false, (error as Error).message]);
@@ -160,9 +163,9 @@ function doctor(flags: Flags, cwd: string): number {
     checks.push(['Coverage report', existsSync(resolve(cwd, config.coverage.lcov)), `${config.coverage.lcov} (run the tests with the lcov reporter)`]);
     const eslint = runVersion(config.eslint.command, cwd);
     checks.push(['ESLint', eslint !== null, eslint ?? `"${config.eslint.command} --version" failed`]);
-    const base = flags.base ?? baseRef(config);
+    const base = baseRef(flags, config);
     const mergeBase = git(['merge-base', base, 'HEAD'], cwd);
-    checks.push(['Git base ref', !config.patchCoverage.enabled || mergeBase !== null, mergeBase ? `${base} (patch coverage)` : `${base} not found; fetch it or set patchCoverage.baseRef`]);
+    checks.push(['Git base ref', mergeBase !== null, mergeBase ? `${base} (its config and baseline judge the change)` : `${base} not found; fetch it or set patchCoverage.baseRef`]);
   }
   try {
     const previous = readBaseline(cwd);
@@ -181,63 +184,7 @@ function runVersion(command: string, cwd: string): string | null {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
-// --- Measuring ---------------------------------------------------------------
-
-function measure(config: Config, baseOverride: string | undefined, cwd: string): Measurement {
-  const lcovPath = resolve(cwd, config.coverage.lcov);
-  if (!existsSync(lcovPath)) {
-    throw new Error(`coverage report not found at ${config.coverage.lcov}; run the tests with the lcov reporter first`);
-  }
-  const coverage = parseLcov(readFileSync(lcovPath, 'utf8'), cwd);
-  const lint = runEslint(config.eslint, resolve(cwd, REPORT_DIR, 'eslint.json'), cwd);
-  // The gate leaves its own folder out of an adopter's numbers; QG_INCLUDE_SELF is for the gate's own repository.
-  const self = `${toRepoPath(dirname(fileURLToPath(import.meta.url)), cwd)}/**`;
-  const excluded = excluder(process.env.QG_INCLUDE_SELF ? config.exclude : [...config.exclude, self]);
-  const sources = readSources(lint.files.filter((file) => !excluded(file)), cwd);
-  const base = baseOverride ?? baseRef(config);
-  const changes = measureChanges({ config, base, coverage, sources: new Set(sources.keys()), cwd });
-  const violations = countViolations(lint.messages, Object.keys(config.eslint.qualityRules), excluded);
-  const oversized = oversizedFiles(sources, config.size);
-  const duplication = detectDuplication(sources, config.duplication);
-  const metrics: Metrics = {
-    coverage: coverageTotals(coverage.values()),
-    duplication: { percentage: duplication.percentage, fragments: duplication.fragments },
-    violations: { qualityRules: violations.total, oversizedFiles: Object.keys(oversized).length },
-    oversized,
-    ruleViolations: violations.perFile,
-  };
-  return { metrics, ...changes, blocks: duplication.blocks };
-}
-
-function baseRef(config: Config): string {
-  const pullRequestBase = process.env.GITHUB_BASE_REF;
-  return pullRequestBase ? `origin/${pullRequestBase}` : config.patchCoverage.baseRef;
-}
-
-function readBaseline(cwd: string): Baseline | null {
-  const file = resolve(cwd, BASELINE_PATH);
-  if (!existsSync(file)) return null;
-  return parseBaseline(JSON.parse(readFileSync(file, 'utf8')), BASELINE_PATH);
-}
-
-/** The baseline as committed at the merge base with `ref`; null when git cannot reach it or it is unreadable. */
-function readBaseBaseline(ref: string, cwd: string): Baseline | null {
-  const mergeBase = git(['merge-base', ref, 'HEAD'], cwd)?.trim();
-  const text = mergeBase ? git(['show', `${mergeBase}:./${BASELINE_PATH}`], cwd) : null;
-  if (!text) return null;
-  try {
-    return parseBaseline(JSON.parse(text), BASELINE_PATH);
-  } catch {
-    return null; // written by another version of the gate: nothing to compare with
-  }
-}
-
-/** Where the numbers in the "Baseline" column come from; the commit and date are git's, not the file's. */
-function baselineSource(committed: Baseline | null, base: Baseline | null, cwd: string): string {
-  if (!committed) return base ? `${BASELINE_PATH} from the base branch (removed in this change)` : 'none (first run)';
-  const change = git(['log', '-1', '--format=%h, %cs', '--', BASELINE_PATH], cwd)?.trim();
-  return change ? `${BASELINE_PATH} (last changed in ${change})` : BASELINE_PATH;
-}
+// --- GitHub Actions ----------------------------------------------------------
 
 /** Job summary and annotations when running in GitHub Actions. */
 function publish(report: Report, markdown: string): void {
