@@ -31,14 +31,19 @@ jobs:
           fetch-depth: 0 # the change is judged by the config and baseline of its base branch
           persist-credentials: false
 
+      # A report committed by mistake would be posted as the one of this run
+      - name: Clear old reports
+        run: rm -rf reports
+
+      # Yarn 2+ is managed by Corepack. Before setup-node, which asks Yarn where its cache is; the
+      # Node that comes with the runner has Corepack, while the one installed below has not from 25 on.
+      - name: Enable Corepack
+        run: corepack enable
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24 # or node-version-file: .nvmrc
           cache: yarn
-
-      # Yarn 2+ is managed by Corepack (bundled with Node up to 24; on newer Node run "npm i -g corepack" first)
-      - name: Enable Corepack
-        run: corepack enable
 
       # 1. Deterministic install from yarn.lock
       - name: Install
@@ -54,8 +59,8 @@ jobs:
       - name: Lint
         run: yarn run lint
 
-      # 4. Types. With project references use "tsc -b --noEmit" here. If tsconfig.json includes scripts/
-      #    and does not set "allowImportingTsExtensions", exclude scripts/quality-gate in it.
+      # 4. Types. With project references use "tsc -b --noEmit" here. Exclude scripts/quality-gate in
+      #    tsconfig.json: the gate is written for its own compiler settings.
       - name: Typecheck
         if: hashFiles('tsconfig.json') != ''
         run: yarn tsc --noEmit
@@ -100,19 +105,21 @@ jobs:
           path: artifact
 
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RESULT: ${{ needs.quality-gate.result }}
         with:
           script: |
             const fs = require('node:fs');
-            const marker = '<!-- node-quality-gate -->';
+            const marker = '<!-- node-quality-gate -->'; // finds the comment to update; in a monorepo, one per package
             const path = 'artifact/reports/quality-gate.md';
             const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            let body = fs.existsSync(path)
-              ? fs.readFileSync(path, 'utf8')
-              : `## Quality gate ❌ no report\n\nA step failed before anything could be measured. See [the run](${run}).\n\n${marker}`;
+            const missing = process.env.RESULT === 'success'
+              ? `## Quality gate ✅ passed\n\nIts report is not in the artifact: check the paths of the upload step in [the run](${run}).`
+              : `## Quality gate ❌ no report\n\nThe job ended with "${process.env.RESULT}" and left no report, most likely because a step before the gate failed. See [the run](${run}).`;
+            let body = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : missing;
             const limit = 65000; // GitHub rejects comment bodies over 65536 characters
-            if (body.length > limit) {
-              body = `${body.slice(0, limit)}\n\n_Report truncated; see the quality-gate artifact._\n${marker}`;
-            }
+            if (body.length > limit) body = `${body.slice(0, limit)}\n\n_Report truncated; see the quality-gate artifact._`;
+            if (!body.includes(marker)) body += `\n${marker}`;
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
             const comments = await github.paginate(github.rest.issues.listComments, {

@@ -31,6 +31,10 @@ jobs:
           fetch-depth: 0 # the change is judged by the config and baseline of its base branch
           persist-credentials: false
 
+      # A report committed by mistake would be posted as the one of this run
+      - name: Clear old reports
+        run: rm -rf reports
+
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest # bun audit --audit-level needs Bun 1.2.21+
@@ -47,8 +51,8 @@ jobs:
       - name: Lint
         run: bun run lint
 
-      # 4. Types. With project references use "tsc -b --noEmit" here. If tsconfig.json includes scripts/
-      #    and does not set "allowImportingTsExtensions", exclude scripts/quality-gate in it.
+      # 4. Types. With project references use "tsc -b --noEmit" here. Exclude scripts/quality-gate in
+      #    tsconfig.json: the gate is written for its own compiler settings.
       - name: Typecheck
         if: hashFiles('tsconfig.json') != ''
         run: bun run tsc --noEmit
@@ -93,19 +97,21 @@ jobs:
           path: artifact
 
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RESULT: ${{ needs.quality-gate.result }}
         with:
           script: |
             const fs = require('node:fs');
-            const marker = '<!-- node-quality-gate -->';
+            const marker = '<!-- node-quality-gate -->'; // finds the comment to update; in a monorepo, one per package
             const path = 'artifact/reports/quality-gate.md';
             const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            let body = fs.existsSync(path)
-              ? fs.readFileSync(path, 'utf8')
-              : `## Quality gate ❌ no report\n\nA step failed before anything could be measured. See [the run](${run}).\n\n${marker}`;
+            const missing = process.env.RESULT === 'success'
+              ? `## Quality gate ✅ passed\n\nIts report is not in the artifact: check the paths of the upload step in [the run](${run}).`
+              : `## Quality gate ❌ no report\n\nThe job ended with "${process.env.RESULT}" and left no report, most likely because a step before the gate failed. See [the run](${run}).`;
+            let body = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : missing;
             const limit = 65000; // GitHub rejects comment bodies over 65536 characters
-            if (body.length > limit) {
-              body = `${body.slice(0, limit)}\n\n_Report truncated; see the quality-gate artifact._\n${marker}`;
-            }
+            if (body.length > limit) body = `${body.slice(0, limit)}\n\n_Report truncated; see the quality-gate artifact._`;
+            if (!body.includes(marker)) body += `\n${marker}`;
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
             const comments = await github.paginate(github.rest.issues.listComments, {
