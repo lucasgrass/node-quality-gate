@@ -26,21 +26,46 @@ const UNIT = new RegExp(
     /\/\/[^\n\r\u2028\u2029]*/,
     /"[^"\\\n]*(?:\\[^][^"\\\n]*)*"?/,
     /'[^'\\\n]*(?:\\[^][^'\\\n]*)*'?/,
-    /`[^`\\]*(?:\\[^][^`\\]*)*`?/,
     /\/(?<=(?:^|[(,=:[!&|?{;+*%~^-]|=>|\b(?:return|typeof|case|in|of|throw|else|do|void|delete|yield|await))\s*\/)(?!>)(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/,
   ]
     .map(({ source }) => source)
+    .concat('[`{}]')
     .join('|'),
   'gm',
 );
+/** The text of a template, up to its end or to the next expression in it. */
+const TEMPLATE_TEXT = /[^`\\$]*(?:(?:\\[^]|\$(?!\{))[^`\\$]*)*(?:`|\$\{)?/y;
 
 /** Every line of the source without its comments, and with the contents of literals replaced by `L` unless they are to be kept. */
 export function stripSource(source: string, literals: 'keep' | 'drop' = 'drop'): string[] {
-  const code = source.replace(UNIT, (unit) => {
-    const comment = /^\/[/*]/.test(unit);
-    if (!comment && literals === 'keep') return unit;
-    return `${comment ? ' ' : 'L'}${unit.replace(/[^\n]+/g, '')}`; // the lines keep their numbers
-  });
+  const breaks = (text: string): string => text.replace(/[^\n]+/g, ''); // the lines keep their numbers
+  const open: number[] = []; // per template expression being read, how many of its braces are open
+  let code = '';
+  let at = 0;
+  const take = (end: number, kind: 'code' | 'comment' | 'literal', mark = 'L'): void => {
+    const text = source.slice(at, end);
+    if (kind === 'comment') code += ` ${breaks(text)}`;
+    else code += literals === 'keep' || (kind === 'code' && open.length === 0) ? text : `${open.length === 0 ? mark : ''}${breaks(text)}`;
+    at = end;
+  };
+  while (at < source.length) {
+    UNIT.lastIndex = at;
+    const match = UNIT.exec(source);
+    take(match?.index ?? source.length, 'code', '');
+    if (!match) break;
+    const [unit] = match;
+    const depth = open.at(-1);
+    if (unit === '`' || (unit === '}' && depth === 0)) {
+      if (unit === '}') open.pop();
+      TEMPLATE_TEXT.lastIndex = at + 1;
+      const text = TEMPLATE_TEXT.exec(source)?.[0] ?? '';
+      take(at + 1 + text.length, 'literal', unit === '`' ? 'L' : '');
+      if (text.endsWith('${')) open.push(0);
+    } else if (unit === '{' || unit === '}') {
+      if (depth !== undefined) open[open.length - 1] = depth + (unit === '{' ? 1 : -1);
+      take(at + 1, 'code', '');
+    } else take(at + unit.length, /^\/[/*]/.test(unit) ? 'comment' : 'literal');
+  }
   return code.split('\n').map((line) => line.replace(/\s+/g, ' ').trim());
 }
 

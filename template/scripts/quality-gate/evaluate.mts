@@ -232,7 +232,9 @@ function compareBaselines({ change, config, ownConfig, base, committed }: Rules,
   const touched = touchedFiles(change);
   // On the base branch itself, and where the measuring changed, every file counts and not only the ones touched.
   const remeasured = proposed !== now || committed.schemaVersion !== SCHEMA_VERSION || change?.files.some(({ path }) => MEASURING.test(path));
-  const all = !base || !change || change.files.length === 0 || remeasured;
+  // A check that starts to block does so for what is already there, too.
+  const modes = ({ eslint, size, duplication }: Config): string => JSON.stringify([eslint.warnOnly, size.mode, duplication.mode]);
+  const all = !base || !change || change.files.length === 0 || remeasured || modes(config) !== modes(ownConfig);
   const review = (by: Config, { metrics, coverableLines }: Measurement): Review =>
     reviewBaseline(committed, {
       base: reference,
@@ -243,8 +245,8 @@ function compareBaselines({ change, config, ownConfig, base, committed }: Rules,
       slack: Math.ceil((coverableLines * by.coverage.tolerance) / 100),
     });
   const { missing, behind, excess, unlocked } = review(ownConfig, proposed);
-  // By the base branch's config: a limit raised in this change does not turn a violation into an accepted one.
-  const unrecorded = new Set((proposed === now ? missing : review(config, now).missing).map(({ key }) => key));
+  // By the base branch's config: a limit raised or a check relaxed in this change does not turn a violation into an accepted one.
+  const unrecorded = new Set(review(config, now).missing.map(({ key }) => key));
   const accepted = comparison.findings.filter((item) => item.mode === 'block' && !unrecorded.has(item.key));
   const mode = config.baseline.loosening;
   const findings = comparison.findings.map((item): Finding =>

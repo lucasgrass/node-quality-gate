@@ -423,6 +423,11 @@ previous percentage when coverage got worse by less than the tolerance, so
 rewriting the file on every pull request cannot walk coverage down 0.1 point
 at a time. Writing the lower value by hand counts as loosening.
 
+Two pull requests can each drop coverage by less than the tolerance and add up
+to more once both are merged. The base branch then fails, and so does every
+pull request after it, whatever it changes. Test the lines that arrived, or
+record the lower value with `--allow-regression` and an approval.
+
 **Merge conflicts.** Two pull requests that change numbers of the same file
 conflict in the baseline. Merge the base branch, resolve by running `baseline`
 again and commit the result; the file is generated, never merge it by hand.
@@ -884,7 +889,15 @@ reasons.
 **The baseline "is behind the code in files this change does not touch"** — an
 earlier pull request was merged without its record, or two that were fine on
 their own met on the base branch. It is a warning. Run `baseline` in a pull
-request of its own, which also turns the base branch green again.
+request of its own, which also turns the base branch green again. This is
+about files; coverage that met the same way is explained under [The baseline
+file](#the-baseline-file).
+
+**I made ESLint read a folder it ignored, fixed what `lint` found there, and
+the gate calls the old violations new** — the change touches files that have no
+record to compare with, and `baseline` refuses. Use two pull requests: fix the
+lint errors while the folder is still ignored, then stop ignoring it and run
+`baseline`.
 
 **`tsc` reports errors in `scripts/quality-gate/`** — exclude the folder in
 `tsconfig.json`; see [Installation](#installation).

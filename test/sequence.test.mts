@@ -123,6 +123,18 @@ test('deleting covered code asks for a new baseline, so the next change starts f
   passes('the next pull request');
 });
 
+test('a check that starts to block asks for what is already there to be recorded', () => {
+  repo.write('src/a.js', 'export const a = (b, c, d, e) => b + c + d + e;\n');
+  assert.match(passes('max-params only warns'), /### Warnings\n\n- max-params/);
+  repo.merge();
+  repo.write('quality-gate.config.json', { eslint: { warnOnly: [] } });
+  asksForBaseline(/max-params violations in `src\/a\.js`: 0 recorded, 1 in the code/);
+  repo.merge();
+  passes('the base branch itself');
+  repo.write('src/a.js', '// why\nexport const a = (b, c, d, e) => b + c + d + e;\n');
+  passes('the next pull request');
+});
+
 test('an improvement may stay unrecorded', () => {
   repo.write('src/legacy.js', 'export const legacy = 1;\n');
   cover(10_000, 9000);

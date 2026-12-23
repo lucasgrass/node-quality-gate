@@ -35,6 +35,11 @@ test('stripSource tells a regular expression from a division and a tag, and keep
   assert.equal(strip("<b>it</b> <i /> {'x'}\n/>\n{/* y */}"), '<b>it</b> <i /> {L}\n/>\n{ }');
   assert.equal(strip('// one\rtwo();\n/* a\nb */ three();\n`c\nd`.four();'), 'two();\n\nthree();\nL\n.four();');
   assert.equal(strip("'it\nnext(); /* open\nend"), 'L\nnext();\n');
+  assert.equal(strip("a(`<b>${x.map((y) => `<i>it's ${y}</i>`).join('')}</b>`); b('c')"), 'a(L); b(L)');
+  assert.equal(strip('`${ { a: { b: 1 } }.a.b }`; c(); `$` + `\\`${d}`; e()'), 'L; c(); L + L; e()');
+  assert.equal(strip('`a\n${b /* ` */}\nc`; d()'), 'L\n\n; d()');
+  assert.equal(strip("`${'x'}//`; // y", 'keep'), "`${'x'}//`;");
+  assert.equal(strip('`test.only(${x} test.only(`; y()'), 'L; y()', 'text that looks like code');
   assert.equal(strip("a('/* x */', `\n * y`); // z", 'keep'), "a('/* x */', `\n* y`);");
   assert.equal(strip(`${'`'}${'x\n'.repeat(500_000)}${'`'}; end`).length, 500_006, 'a long template does not exhaust the stack');
 });

@@ -152,6 +152,20 @@ test('where loosening the baseline only warns, a higher limit in the config is s
   assert.match(output, REGRESSION);
 });
 
+test('where loosening only warns, a check this change relaxes in its own config still blocks what is not recorded', () => {
+  repo.write('quality-gate.config.json', { baseline: { loosening: 'warn' } });
+  repo.commit('lenient');
+  repo.git('branch', '--force', 'main', 'change');
+  repo.branch('change');
+  repo.write('src/app.js', GOOD + BAD);
+  repo.write('quality-gate.config.json', { baseline: { loosening: 'warn' }, eslint: { warnOnly: ['complexity'] } });
+  repo.commit('change'); // the baseline stays as it was
+  const { status, output } = repo.gate('check');
+  assert.equal(status, 1, output);
+  assert.match(output, REGRESSION);
+  assert.doesNotMatch(output, /Baseline loosened/);
+});
+
 const OTHER = { name: 'mime-types', version: '2.1.35' };
 const DOWNLOAD = { resolved: `${NPM}/mime-types/-/mime-types-2.1.35.tgz` };
 /** One file edited, and `npm ci` installs something else as `ms`. */
@@ -176,6 +190,7 @@ for (const [name, packages] of LOCKFILES) {
 
 const FOCUSED: Array<[string, string, string]> = [
   ['a regex that looks like the start of a comment', 'src/app.test.js', "const trim = (u) => u.replace(/\\/*$/, '');\ntest.only('a', run);\n"],
+  ['a template inside a template', 'src/app.test.js', "const link = `\n  <a href=\"${ssl ? `https://${host}` : '#'}\">x</a>\n`;\ntest.only('a', run);\n"],
   ['a regex with a backtick', 'src/app.test.js', "const tick = /`/;\ntest.only('a', run);\n"],
   ['a comment that ends in a carriage return', 'src/app.test.js', "\n// note\rtest.only('a', run);\n"],
   ['a file name git quotes', 'src/b"c\\d.test.js', "\ntest.only('a', run);\n"],
@@ -186,7 +201,8 @@ for (const [name, file, content] of FOCUSED) {
     repo.write(file, content);
     const { status, output } = check();
     assert.equal(status, 1, output);
-    assert.ok(output.includes(`Focused tests, which keep every other test from running: \`${file}:2\``), output);
+    const line = content.split('\n').findIndex((text) => text.includes('.only')) + 1;
+    assert.ok(output.includes(`Focused tests, which keep every other test from running: \`${file}:${line}\``), output);
   });
 }
 

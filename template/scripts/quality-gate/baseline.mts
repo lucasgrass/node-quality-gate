@@ -58,7 +58,23 @@ export function reviewBaseline(committed: Baseline, { base, change, measured, co
     if (value > Math.max(was, is)) review.excess.push(`${name}: ${value} recorded, ${was} on the base branch and ${is} in the code`);
     if (value > is) review.unlocked = true;
   }
+  if (review.excess.length === 0) review.excess.push(...excessTotals(committed, base, measured));
   return review;
+}
+
+/** Entry by entry is not enough: a record kept in the old place and repeated in the new one leaves room for another violation. */
+function excessTotals(...[committed, base, measured]: Metrics[]): string[] {
+  const totals = (metrics: Metrics | undefined): Map<string, number> => {
+    const sums = new Map([['oversized files', Object.keys(metrics?.oversized ?? {}).length]]);
+    for (const counts of Object.values(metrics?.ruleViolations ?? {})) {
+      for (const [rule, count] of Object.entries(counts)) sums.set(`${rule} violations`, (sums.get(`${rule} violations`) ?? 0) + count);
+    }
+    return sums;
+  };
+  const [was, is] = [totals(base), totals(measured)];
+  return [...totals(committed)]
+    .filter(([name, value]) => value > Math.max(was.get(name) ?? 0, is.get(name) ?? 0))
+    .map(([name, value]) => `${name} in total: ${value} recorded, ${was.get(name) ?? 0} on the base branch and ${is.get(name) ?? 0} in the code`);
 }
 
 /** Coverage differs a little between machines, so here "the same" means within the tolerance. */
@@ -66,8 +82,11 @@ function reviewCoverage([recorded, was, is]: [CoverageMetrics, CoverageMetrics, 
   if (recorded.lines > is.lines + tolerance + ROUNDING) {
     review.missing.push({ key: 'coverage', text: `lines coverage: ${pct(recorded.lines)} recorded, ${pct(is.lines)} in the code` });
   }
-  // A drop inside the tolerance is not written down, or a little at a time would add up.
-  const lowest = is.lines < was.lines - tolerance ? is.lines - tolerance - ROUNDING : was.lines;
+  // A drop inside the tolerance is not written down, or a little at a time would add up. Where only covered code
+  // went away, one machine can measure it just past the tolerance and another just inside.
+  const dropped = is.lines < was.lines - tolerance;
+  const nearly = recorded.lines < was.lines - tolerance && (is.uncovered ?? 0) <= (was.uncovered ?? Infinity);
+  const lowest = dropped || nearly ? is.lines - tolerance - ROUNDING : was.lines;
   if (recorded.lines < lowest) {
     review.excess.push(`lines coverage: ${pct(recorded.lines)} recorded, ${pct(was.lines)} on the base branch and ${pct(is.lines)} in the code`);
   }

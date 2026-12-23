@@ -44,6 +44,20 @@ test('every number recorded worse than on the base branch and in the code is exc
   ]);
 });
 
+test('a record kept in the old place and repeated in the new one is excess in the total', () => {
+  const at = (...files: string[]): Metrics => ({
+    ...BASELINE,
+    oversized: Object.fromEntries(files.map((file) => [file, { lines: 500, bytes: 9 }])),
+    ruleViolations: Object.fromEntries(files.map((file) => [file, { complexity: 1 }])),
+  });
+  assert.deepEqual(review(at('a.ts', 'b.ts'), at('a.ts'), at('b.ts')).excess, [
+    'oversized files in total: 2 recorded, 1 on the base branch and 1 in the code',
+    'complexity violations in total: 2 recorded, 1 on the base branch and 1 in the code',
+  ]);
+  assert.deepEqual(review(at('b.ts'), at('a.ts'), at('b.ts')), CLEAN);
+  assert.deepEqual(review(at('a.ts', 'b.ts'), at('a.ts'), at('a.ts', 'b.ts')).excess, [], 'a real increase is judged as a regression');
+});
+
 test('coverage: noise between machines is accepted, and a drop inside the tolerance is not written down', () => {
   const at = (lines: number, uncovered = 200): Metrics => ({ ...BASELINE, coverage: { lines, uncovered } });
   assert.deepEqual(review(at(80), at(80), at(79.9, 202)), CLEAN, 'not updated');
@@ -51,6 +65,8 @@ test('coverage: noise between machines is accepted, and a drop inside the tolera
   assert.deepEqual(review(at(59.9, 402), at(80), at(60, 400)), CLEAN, 'a drop recorded on another machine');
   assert.equal(review(at(79.9), at(80), at(79.9)).excess.length, 1, 'a little at a time adds up');
   assert.equal(review(at(59.8), at(80), at(60)).excess.length, 1);
+  assert.deepEqual(review(at(79.88), at(80), at(79.92, 196)), CLEAN, 'covered code deleted, just past the tolerance on one machine and inside on the other');
+  assert.equal(review(at(79.88, 205), at(80), at(79.92, 204)).excess.length, 1, 'the same numbers with more code untested');
   assert.equal(review(at(80, 203), at(80), at(80)).excess.length, 1);
   assert.deepEqual(review(at(80), at(80), at(60)).missing, [{ key: 'coverage', text: 'lines coverage: 80% recorded, 60% in the code' }]);
   assert.deepEqual(review(at(80, 10), at(80), at(80)).missing.map(({ text }) => text), ['uncovered lines: 10 recorded, 200 on the base branch and 200 in the code']);
