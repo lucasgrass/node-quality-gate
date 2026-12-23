@@ -7,30 +7,73 @@
  * for having no parser.
  */
 import { createHash } from 'node:crypto';
-import type { DuplicatedBlock, DuplicationMetrics } from './types.mts';
-import { round2 } from './util.mts';
+import type { CodeBlock, DuplicatedBlock } from './types.mts';
 
 export type CodeLine = { line: number; text: string; tokens: number };
 export type DuplicationOptions = { minLines: number; minTokens: number };
-export type DuplicationResult = DuplicationMetrics & {
-  duplicatedLines: number;
-  totalLines: number;
-  blocks: DuplicatedBlock[];
-};
-
-const IMPORT_LINE = /^(import[\s{(*L]|export\s+(\*|\{[^}]*\})\s+from\b|(const|let|var)\s[^=]*=\s*require\s*\()/;
-const PUNCTUATION_ONLY = /^[{}()[\];,.:]*$/;
+export const IMPORT_LINE = /^(import[\s{(*L]|export\s+(\*|\{[^}]*\})\s+from\b|(const|let|var)\s[^=]*=\s*require\s*\()/;
+export const PUNCTUATION_ONLY = /^[{}()[\];,.:]*$/;
 const TOKEN = /\w+|[^\s\w]/g;
 
-type ScanState = { inBlockComment: boolean; inTemplate: boolean };
+/**
+ * What is read as one unit, so a quote or a comment sign inside one of them starts nothing: a
+ * comment, a string, a template, a regular expression. A `/` starts a regular expression after
+ * an operator, a keyword or a line break; elsewhere it is a division or a tag.
+ */
+const UNIT = new RegExp(
+  [
+    /\/\*[^]*?(?:\*\/|$(?![^]))/,
+    /\/\/[^\n\r\u2028\u2029]*/,
+    /"[^"\\\n]*(?:\\[^][^"\\\n]*)*"?/,
+    /'[^'\\\n]*(?:\\[^][^'\\\n]*)*'?/,
+    /\/(?<=(?:^|[(,=:[!&|?{;+*%~^-]|=>|\b(?:return|typeof|case|in|of|throw|else|do|void|delete|yield|await))\s*\/)(?!>)(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/,
+  ]
+    .map(({ source }) => source)
+    .concat('[`{}]')
+    .join('|'),
+  'gm',
+);
+/** The text of a template, up to its end or to the next expression in it. */
+const TEMPLATE_TEXT = /[^`\\$]*(?:(?:\\[^]|\$(?!\{))[^`\\$]*)*(?:`|\$\{)?/y;
+
+/** Every line of the source without its comments, and with the contents of literals replaced by `L` unless they are to be kept. */
+export function stripSource(source: string, literals: 'keep' | 'drop' = 'drop'): string[] {
+  const breaks = (text: string): string => text.replace(/[^\n]+/g, ''); // the lines keep their numbers
+  const open: number[] = []; // per template expression being read, how many of its braces are open
+  let code = '';
+  let at = 0;
+  const take = (end: number, kind: 'code' | 'comment' | 'literal', mark = 'L'): void => {
+    const text = source.slice(at, end);
+    if (kind === 'comment') code += ` ${breaks(text)}`;
+    else code += literals === 'keep' || (kind === 'code' && open.length === 0) ? text : `${open.length === 0 ? mark : ''}${breaks(text)}`;
+    at = end;
+  };
+  while (at < source.length) {
+    UNIT.lastIndex = at;
+    const match = UNIT.exec(source);
+    take(match?.index ?? source.length, 'code', '');
+    if (!match) break;
+    const [unit] = match;
+    const depth = open.at(-1);
+    if (unit === '`' || (unit === '}' && depth === 0)) {
+      if (unit === '}') open.pop();
+      TEMPLATE_TEXT.lastIndex = at + 1;
+      const text = TEMPLATE_TEXT.exec(source)?.[0] ?? '';
+      take(at + 1 + text.length, 'literal', unit === '`' ? 'L' : '');
+      if (text.endsWith('${')) open.push(0);
+    } else if (unit === '{' || unit === '}') {
+      if (depth !== undefined) open[open.length - 1] = depth + (unit === '{' ? 1 : -1);
+      take(at + 1, 'code', '');
+    } else take(at + unit.length, /^\/[/*]/.test(unit) ? 'comment' : 'literal');
+  }
+  return code.split('\n').map((line) => line.replace(/\s+/g, ' ').trim());
+}
 
 /** Code lines worth comparing, with their original line number and token count. */
 export function normalizeSource(source: string): CodeLine[] {
   const result: CodeLine[] = [];
-  const state: ScanState = { inBlockComment: false, inTemplate: false };
   let previous = '';
-  source.split('\n').forEach((raw, index) => {
-    const text = stripLine(raw, state).replace(/\s+/g, ' ').trim();
+  stripSource(source).forEach((text, index) => {
     if (text === '' || text === previous || IMPORT_LINE.test(text) || PUNCTUATION_ONLY.test(text)) return;
     previous = text;
     result.push({ line: index + 1, text, tokens: (text.match(TOKEN) ?? []).length });
@@ -38,81 +81,30 @@ export function normalizeSource(source: string): CodeLine[] {
   return result;
 }
 
-/** One line without comments, with every string literal replaced by `L`. */
-function stripLine(raw: string, state: ScanState): string {
-  let out = '';
-  for (let i = 0; i < raw.length; i++) {
-    const char = raw.charAt(i);
-    const next = raw.charAt(i + 1);
-    if (state.inBlockComment) {
-      if (char === '*' && next === '/') {
-        state.inBlockComment = false;
-        i++;
-      }
-    } else if (state.inTemplate) {
-      const end = closingQuote(raw, i, '`');
-      if (end === -1) return out;
-      state.inTemplate = false;
-      out += 'L';
-      i = end;
-    } else if (char === '/' && next === '*') {
-      state.inBlockComment = true;
-      i++;
-    } else if (char === '/' && next === '/') {
-      return out;
-    } else if (char === '"' || char === "'" || char === '`') {
-      const end = closingQuote(raw, i + 1, char);
-      if (end === -1) {
-        state.inTemplate = char === '`';
-        return `${out}L`;
-      }
-      out += 'L';
-      i = end;
-    } else {
-      out += char;
-    }
-  }
-  return out;
-}
-
-/** Index of the closing quote, honouring backslash escapes; -1 when the line ends first. */
-function closingQuote(raw: string, from: number, quote: string): number {
-  for (let i = from; i < raw.length; i++) {
-    if (raw.charAt(i) === '\\') i++;
-    else if (raw.charAt(i) === quote) return i;
-  }
-  return -1;
-}
-
-export function detectDuplication(
-  sources: ReadonlyMap<string, string>,
-  options: DuplicationOptions,
-): DuplicationResult {
-  const normalized = new Map<string, CodeLine[]>();
-  let totalLines = 0;
-  for (const [file, source] of sources) {
-    normalized.set(file, normalizeSource(source));
-    totalLines += source === '' ? 0 : source.split('\n').length - (source.endsWith('\n') ? 1 : 0);
-  }
-  const blocks: DuplicatedBlock[] = [];
-  let duplicatedLines = 0;
+/** Every duplicated block, with one of the places that repeat it. */
+export function detectDuplication(sources: ReadonlyMap<string, string>, options: DuplicationOptions): DuplicatedBlock[] {
+  const normalized = new Map([...sources].map(([file, source]) => [file, normalizeSource(source)]));
+  const found: Array<CodeBlock & { twin: Position }> = [];
   for (const [file, starts] of duplicatedWindows(normalized, options)) {
-    for (const block of mergeWindows(file, starts, normalized.get(file) ?? [], options.minLines)) {
-      blocks.push(block);
-      duplicatedLines += block.endLine - block.startLine + 1;
-    }
+    found.push(...mergeWindows(file, starts, normalized.get(file) ?? [], options.minLines));
   }
-  blocks.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.startLine - b.startLine));
-  const percentage = totalLines === 0 ? 0 : round2((duplicatedLines / totalLines) * 100);
-  return { percentage, fragments: blocks.length, duplicatedLines, totalLines, blocks };
+  found.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.startLine - b.startLine));
+  return found.map(({ twin: [file, index], ...block }) => {
+    const line = normalized.get(file)?.[index]?.line ?? 0;
+    const copy = found.find((other) => other.file === file && other.startLine <= line && line <= other.endLine);
+    return { ...block, copyOf: { file, startLine: copy?.startLine ?? line, endLine: copy?.endLine ?? line } };
+  });
 }
 
-/** Start index (into the normalized lines) of every window whose hash appears more than once. */
+/** A file and an index into its normalized lines. */
+type Position = [string, number];
+
+/** Start index of every window whose hash appears more than once, with another place it appears. */
 function duplicatedWindows(
   normalized: Map<string, CodeLine[]>,
   { minLines, minTokens }: DuplicationOptions,
-): Map<string, number[]> {
-  const occurrences = new Map<string, Array<[string, number]>>();
+): Map<string, Map<number, Position>> {
+  const occurrences = new Map<string, Position[]>();
   for (const [file, lines] of normalized) {
     for (let start = 0; start + minLines <= lines.length; start++) {
       const window = lines.slice(start, start + minLines);
@@ -123,39 +115,33 @@ function duplicatedWindows(
       occurrences.set(key, seen);
     }
   }
-  const starts = new Map<string, number[]>();
+  const starts = new Map<string, Map<number, Position>>();
   for (const seen of occurrences.values()) {
-    if (seen.length < 2) continue;
-    for (const [file, start] of seen) {
-      const list = starts.get(file) ?? [];
-      list.push(start);
-      starts.set(file, list);
+    const [first, second] = seen;
+    if (!first || !second) continue;
+    for (const position of seen) {
+      const inFile = starts.get(position[0]) ?? new Map<number, Position>();
+      starts.set(position[0], inFile.set(position[1], position === first ? second : first));
     }
   }
   return starts;
 }
 
 /** Overlapping or adjacent windows become one block with physical line numbers. */
-function mergeWindows(file: string, starts: number[], lines: CodeLine[], minLines: number): DuplicatedBlock[] {
-  const [first, ...rest] = [...new Set(starts)].sort((a, b) => a - b);
-  if (first === undefined) return [];
-  const blocks: DuplicatedBlock[] = [];
-  let blockStart = first;
-  let last = first;
-  const flush = (): void => {
-    blocks.push({
-      file,
-      startLine: lines[blockStart]?.line ?? 0,
-      endLine: lines[last + minLines - 1]?.line ?? 0,
-    });
-  };
-  for (const start of rest) {
-    if (start > last + minLines) {
-      flush();
-      blockStart = start;
-    }
+function mergeWindows(
+  file: string,
+  starts: Map<number, Position>,
+  lines: CodeLine[],
+  minLines: number,
+): Array<CodeBlock & { twin: Position }> {
+  const blocks: Array<CodeBlock & { twin: Position }> = [];
+  let last = Number.NEGATIVE_INFINITY;
+  for (const [start, twin] of [...starts].sort(([a], [b]) => a - b)) {
+    const endLine = lines[start + minLines - 1]?.line ?? 0;
+    const open = blocks.at(-1);
+    if (open && start <= last + minLines) open.endLine = endLine;
+    else blocks.push({ file, startLine: lines[start]?.line ?? 0, endLine, twin });
     last = start;
   }
-  flush();
   return blocks;
 }

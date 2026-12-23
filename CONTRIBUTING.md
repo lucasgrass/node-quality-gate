@@ -13,6 +13,10 @@ a gate anyone can read in one sitting, so simplicity wins over features.
   commit SHA with a `# vX.Y.Z` comment. Dependabot keeps them current
   (`.github/dependabot.yml` also watches the template workflows).
 - Behaviour changes need a test in `test/` and a line in `CHANGELOG.md`.
+- A way to pass the gate without improving the code is a bug. Reproduce it in
+  `test/bypass.test.mts` as a pull request that must fail, then fix it.
+- The gate gives the same verdict for the same commit: no network access in
+  `check`, and no calls to an AI model.
 
 ## Setup
 

@@ -1,4 +1,4 @@
-# node-quality-gate v0.2.0 — https://github.com/lucasgrass/node-quality-gate
+# node-quality-gate v0.3.0 — https://github.com/lucasgrass/node-quality-gate
 # Quality gate for projects using Yarn (Berry, 2+). Copy to .github/workflows/quality-gate.yml.
 #
 # Expects in your project:
@@ -24,21 +24,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: read
-      pull-requests: write
+      contents: read # this job runs the pull request's own code, so it gets nothing else
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # patch coverage diffs the pull request against its base branch
+          fetch-depth: 0 # the change is judged by the config and baseline of its base branch
+          persist-credentials: false
+
+      # A report committed by mistake would be posted as the one of this run
+      - name: Clear old reports
+        run: rm -rf reports
+
+      # Yarn 2+ is managed by Corepack. Before setup-node, which asks Yarn where its cache is; the
+      # Node that comes with the runner has Corepack, while the one installed below has not from 25 on.
+      - name: Enable Corepack
+        run: corepack enable
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24 # or node-version-file: .nvmrc
           cache: yarn
-
-      # Yarn 2+ is managed by Corepack (bundled with Node up to 24; on newer Node run "npm i -g corepack" first)
-      - name: Enable Corepack
-        run: corepack enable
 
       # 1. Deterministic install from yarn.lock
       - name: Install
@@ -48,46 +53,73 @@ jobs:
       - name: Audit (critical)
         run: yarn npm audit --severity critical
 
-      # 3. High vulnerabilities only warn
-      - name: Audit (high)
-        run: yarn npm audit --severity high || echo "::warning title=Audit::High severity vulnerabilities found; see this step's log."
-
       # Yarn 1 (classic)? "yarn audit --level" does not change the exit code; see the manual for the workaround.
 
-      # 4. The project's own lint; errors fail here
+      # 3. The project's own lint; errors fail here
       - name: Lint
         run: yarn run lint
+
+      # 4. Types. With project references use "tsc -b --noEmit" here. Exclude scripts/quality-gate in
+      #    tsconfig.json: the gate is written for its own compiler settings.
+      - name: Typecheck
+        if: hashFiles('tsconfig.json') != ''
+        run: yarn tsc --noEmit
 
       # 5. Tests with coverage; must write coverage/lcov.info
       - name: Tests with coverage
         run: yarn run test:coverage
 
-      # 6. The ratchet: compares with quality-gate.baseline.json and fails on regressions
+      # 6. The ratchet: compares with the baseline of the base branch and fails on regressions
       - name: Quality gate
         run: node scripts/quality-gate/cli.mts check
         env:
           QG_ESLINT_COMMAND: yarn eslint
 
-      # 7. Sticky comment on the pull request (the job summary is written by the script).
-      #    Skipped on pull requests from forks, where GITHUB_TOKEN is read-only.
-      - name: Comment on the pull request
-        if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-        continue-on-error: true
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      # 7. Coverage and reports as artifacts; the next job reads the report from here
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-gate
+          path: |
+            coverage/
+            reports/
+          if-no-files-found: ignore
+
+  # 8. Sticky comment on the pull request, in a job of its own: it can write to the pull request and
+  #    runs none of its code. Skipped on pull requests from forks, where the token is read-only; the
+  #    job summary has the same report.
+  comment:
+    name: Comment on the pull request
+    needs: quality-gate
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true # there is none when the job failed before the tests
+        with:
+          name: quality-gate
+          path: artifact
+
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RESULT: ${{ needs.quality-gate.result }}
         with:
           script: |
             const fs = require('node:fs');
-            const marker = '<!-- node-quality-gate -->';
-            const path = 'reports/quality-gate.md';
-            if (!fs.existsSync(path)) {
-              core.info('No quality gate report to post (an earlier step failed).');
-              return;
-            }
-            let body = fs.readFileSync(path, 'utf8');
+            const marker = '<!-- node-quality-gate -->'; // finds the comment to update; in a monorepo, one per package
+            const path = 'artifact/reports/quality-gate.md';
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const missing = process.env.RESULT === 'success'
+              ? `## Quality gate ⚠️ no report\n\nThe job passed and left no report: the gate step did not run, or the upload step has the wrong paths. See [the run](${run}).`
+              : `## Quality gate ❌ no report\n\nThe job ended with "${process.env.RESULT}" and left no report, most likely because a step before the gate failed. See [the run](${run}).`;
+            let body = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : missing;
             const limit = 65000; // GitHub rejects comment bodies over 65536 characters
-            if (body.length > limit) {
-              body = `${body.slice(0, limit)}\n\n_Report truncated; see the quality-gate artifact._\n${marker}`;
-            }
+            if (body.length > limit) body = `${body.slice(0, limit)}\n\n_Report truncated; see the quality-gate artifact._`;
+            if (!body.includes(marker)) body += `\n${marker}`;
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
             const comments = await github.paginate(github.rest.issues.listComments, {
@@ -102,14 +134,3 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
-
-      # 8. Coverage and reports as artifacts
-      - name: Upload reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: quality-gate
-          path: |
-            coverage/
-            reports/
-          if-no-files-found: ignore

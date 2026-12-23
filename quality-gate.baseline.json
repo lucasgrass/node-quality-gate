@@ -1,26 +1,24 @@
 {
-  "schemaVersion": 1,
-  "tool": "node-quality-gate 0.2.0",
+  "schemaVersion": 2,
+  "tool": "node-quality-gate 0.3.0",
   "coverage": {
-    "lines": 95.85,
-    "functions": 96.69,
-    "branches": 88.74
+    "lines": 99.13,
+    "uncovered": 21
   },
-  "duplication": {
-    "percentage": 0,
-    "fragments": 0
-  },
-  "violations": {
-    "qualityRules": 7,
-    "oversizedFiles": 0
-  },
+  "duplicatedFragments": 0,
   "oversized": {},
   "ruleViolations": {
+    "template/scripts/quality-gate/baseline.mts": {
+      "max-params": 1
+    },
     "template/scripts/quality-gate/duplication.mts": {
       "max-params": 1
     },
-    "template/scripts/quality-gate/ratchet.mts": {
-      "max-params": 4
+    "template/scripts/quality-gate/evaluate.mts": {
+      "max-params": 1
+    },
+    "template/scripts/quality-gate/lockfile.mts": {
+      "max-params": 1
     },
     "template/scripts/quality-gate/report.mts": {
       "max-params": 1

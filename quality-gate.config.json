@@ -1,4 +1,3 @@
 {
-  "patchCoverage": { "mode": "block" },
-  "baseline": { "loosening": "block" }
+  "patchCoverage": { "mode": "block" }
 }

@@ -1,6 +1,6 @@
 /**
  * End-to-end check of the template against example/:
- * copy → lint → coverage → doctor → check (no baseline) → baseline → check (pass)
+ * copy → lint → types → coverage → doctor → check (no baseline) → baseline → check (pass)
  * → inject regressions → check (fail, with the expected messages) → baseline refuses → restore.
  *
  *   npm run test:e2e
@@ -55,9 +55,10 @@ try {
     cpSync(join(template, 'quality-gate.config.json'), join(example, 'quality-gate.config.json'));
   });
 
-  step('install, lint and test with coverage', () => {
+  step('install, lint, check types and test with coverage', () => {
     if (!existsSync(join(example, 'node_modules'))) run('npm', ['ci']);
     run('npm', ['run', 'lint']);
+    run('npx', ['--no-install', 'tsc', '--noEmit']);
     run('npm', ['run', 'test:coverage']);
     assert.ok(existsSync(join(example, 'coverage/lcov.info')), 'coverage/lcov.info was not written');
   });
@@ -70,55 +71,33 @@ try {
   step('check without a baseline passes and says so', () => {
     const { stdout } = run('node', [...gate, 'check', '--base', 'HEAD']);
     assert.match(stdout, /Quality gate ✅ passed/);
-    assert.match(stdout, /Baseline: none \(first run\)/);
+    assert.match(stdout, /Judged with the config and baseline of this change, because the base branch has none here/);
     assert.match(stdout, /No quality-gate\.baseline\.json yet/);
   });
 
-  let baselineViolations = 0;
   step('baseline records the current state', () => {
     run('node', [...gate, 'baseline', '--base', 'HEAD']);
     const baseline = JSON.parse(readFileSync(join(example, 'quality-gate.baseline.json'), 'utf8'));
-    assert.equal(baseline.schemaVersion, 1);
+    assert.equal(baseline.schemaVersion, 2);
     assert.ok(baseline.coverage.lines > 0 && baseline.coverage.lines < 100, `lines ${baseline.coverage.lines}`);
-    baselineViolations = baseline.violations.qualityRules;
-    assert.ok(baselineViolations >= 2, `expected legacy.ts violations, got ${baselineViolations}`);
-    assert.ok(baseline.ruleViolations['src/legacy.ts']?.['max-depth'] >= 1);
-    assert.equal(baseline.violations.oversizedFiles, 0);
-    assert.equal(baseline.duplication.fragments, 0);
+    assert.ok(baseline.coverage.uncovered > 0);
+    assert.deepEqual(baseline.ruleViolations, { 'src/legacy.ts': { 'max-params': 1 } });
+    assert.deepEqual(baseline.oversized, {});
+    assert.equal(baseline.duplicatedFragments, 0);
   });
 
   step('check against the fresh baseline passes', () => {
     const { stdout } = run('node', [...gate, 'check', '--base', 'HEAD']);
     assert.match(stdout, /Quality gate ✅ passed/);
-    assert.match(stdout, /\| Quality rule violations \| \d+ \| \d+ \| — \|/);
+    assert.match(stdout, /\| `max-params` violations \| 1 \| 1 \| — \|/);
   });
 
-  step('inject regressions: oversized file, deeper nesting, a copied module', () => {
+  step('inject regressions: an oversized file, a tangled function, a copied module', () => {
     const rows = Array.from({ length: 450 }, (_, i) => `export const row${i} = ${i};`).join('\n');
     writeFileSync(injected[0] as string, `${rows}\n`);
     writeFileSync(injected[1] as string, legacyOriginal); // a verbatim copy in a second module
-    writeFileSync(
-      legacyPath,
-      `${legacyOriginal}
-export function deeper(flags: boolean[]): number {
-  let count = 0;
-  for (const a of flags) {
-    if (a) {
-      if (flags.length > 1) {
-        if (flags.length > 2) {
-          if (flags.length > 3) {
-            if (flags.length > 4) {
-              count++;
-            }
-          }
-        }
-      }
-    }
-  }
-  return count;
-}
-`,
-    );
+    const branches = Array.from({ length: 25 }, (_, i) => `  if (code === ${i}) return 'state ${i}'; // eslint-disable-line`).join('\n');
+    writeFileSync(legacyPath, `${legacyOriginal}\nexport function tangled(code: number): string {\n${branches}\n  return 'unknown';\n}\n`);
     run('npm', ['run', 'test:coverage']);
   });
 
@@ -129,14 +108,12 @@ export function deeper(flags: boolean[]): number {
       GITHUB_STEP_SUMMARY: summary,
     });
     assert.match(stdout, /Quality gate ❌ \d+ regressions/);
-    assert.match(stdout, /- src\/generated\.ts crossed the limit with 450 lines and \d+ bytes/);
-    assert.match(stdout, /- max-depth violations increased in src\/legacy\.ts \(\d+ -> \d+\)/);
-    assert.match(stdout, /- Quality rule violations increased from \d+ to \d+/);
-    assert.match(stdout, /- Lines coverage dropped from [\d.]+% to [\d.]+%/);
-    assert.match(stdout, /- Duplication rose from 0% to [\d.]+%/);
-    assert.match(stdout, /- Duplicated fragments increased from 0 to 2/);
-    assert.match(stdout, /- Patch coverage [\d.]+% is below the minimum of 80%/);
-    assert.match(stdout, /^::error title=Quality gate::src\/generated\.ts crossed the limit/m);
+    assert.match(stdout, /- `src\/generated\.ts` has 450 lines and \d+ bytes, over the limit of 400 lines or 40000 bytes/);
+    assert.match(stdout, /- complexity \(limit 20\) violations went from 0 to 1: `src\/legacy\.ts:\d+` \(0 -> 1\)/);
+    assert.match(stdout, /- Lines coverage dropped from [\d.]+% to [\d.]+%, and lines no test runs went from \d+ to \d+/);
+    assert.match(stdout, /- Duplicated fragments went from 0 to 2: `src\/legacy-copy\.ts:\d+-\d+` repeats `src\/legacy\.ts:\d+-\d+`/);
+    assert.match(stdout, /- Patch coverage [\d.]+% is below the minimum of 80% .* No test runs .*`src\/legacy\.ts:\d+/);
+    assert.match(stdout, /^::error title=Quality gate::`src\/generated\.ts` has 450 lines/m);
     assert.match(stdout, /^::warning title=Quality gate::Patch coverage/m);
     assert.match(readFileSync(summary, 'utf8'), /## Quality gate ❌/);
     const report = JSON.parse(readFileSync(join(example, 'reports/quality-gate.json'), 'utf8'));
