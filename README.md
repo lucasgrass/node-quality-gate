@@ -22,7 +22,7 @@ dependencies).
 >
 > > ⚠️ **This pull request changes how it is checked.** Review these first:
 > >
-> > - `quality-gate.config.json`: eslint.qualityRules.complexity: 20 -> 40 (applies after the merge)
+> > - `quality-gate.config.json`: `eslint.qualityRules.complexity: 20 -> 40` (applies after the merge)
 >
 > Judged with the config and baseline of the base branch (c05805c).
 >
@@ -45,14 +45,14 @@ dependencies).
 > ### Regressions
 >
 > - Lines coverage dropped from 9.09% to 2.13%, and lines no test runs went from 20 to 46. Test the uncovered lines of this change, or restore the tests it removed
-> - complexity (limit 20) violations went from 0 to 1: src/legacy.ts:37 (0 -> 1). Split the function or remove branches until every piece is within the limit
+> - complexity (limit 20) violations went from 0 to 1: `src/legacy.ts:37` (0 -> 1). Split the function or remove branches until every piece is within the limit
 >
 > ### Warnings
 >
-> - Patch coverage 0% is below the minimum of 80% (0 of 25 changed lines covered). No test runs src/legacy.ts:38-62
-> - Tests skipped by this change: test/math.test.ts:5. Fix them, or say in the pull request why they can wait
-> - Existing tests lost lines: test/math.test.ts (1 line). They are evidence this change did not write; check they still demand what they did
-> - Type escapes (`any`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`) went from 0 to 1 in the changed files: src/legacy.ts:37. Write the real type, or `unknown` and narrow it
+> - Patch coverage 0% is below the minimum of 80% (0 of 25 changed lines covered). No test runs `src/legacy.ts:38-62`
+> - Tests skipped by this change: `test/math.test.ts:5`. Fix them, or say in the pull request why they can wait
+> - Existing tests lost lines: `test/math.test.ts` (1 line). They are evidence this change did not write; check they still demand what they did
+> - Type escapes (`any`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`) went from 0 to 1 in the changed files: `src/legacy.ts:37`. Write the real type, or `unknown` and narrow it
 
 In that pull request the new function carries an `eslint-disable` comment and
 the config raises the limit. Neither helped: the gate ignores the comment and
@@ -123,20 +123,25 @@ and fix every regression it lists. Do not run `baseline --allow-regression`.
    that writes `coverage/lcov.info` (Vitest: `vitest run --coverage` with
    `reporter: ['text', 'lcov']`; Jest: `jest --coverage` with
    `coverageReporters: ['text', 'lcov']`; Bun: `bun test --coverage --coverage-reporter=lcov`).
-3. Check the environment and write the first baseline:
+3. Add `coverage/` and `reports/` to `.gitignore`, and
+   `"exclude": ["node_modules", "scripts/quality-gate"]` to `tsconfig.json`
+   unless its `include` leaves `scripts/` out: the gate is written for its own
+   compiler settings, and the workflow runs `tsc`.
+4. Check the environment and write the first baseline:
 
    ```sh
-   node scripts/quality-gate/cli.mts doctor
    npm run lint && npm run test:coverage
+   node scripts/quality-gate/cli.mts doctor
    node scripts/quality-gate/cli.mts baseline
    ```
 
-4. Commit everything, including `quality-gate.baseline.json`, and open a pull
+5. Commit everything, including `quality-gate.baseline.json`, and open a pull
    request. Make the "Quality gate" check required in your branch protection,
    and give the workflow, the gate and its config an owner in `CODEOWNERS`.
-5. When a pull request improves a metric, run `baseline` again in that pull
-   request. The bar moves up with the code.
-6. Later, `node scripts/quality-gate/cli.mts upgrade` replaces the scripts
+6. When a pull request improves a metric, run `baseline` again in that pull
+   request. The bar moves up with the code. When one moves code that is over a
+   limit, the gate asks for the same.
+7. Later, `node scripts/quality-gate/cli.mts upgrade` replaces the scripts
    with the latest release and tells you what changed.
 
 The [manual](docs/manual.md) covers every option, the per-package-manager
@@ -149,23 +154,25 @@ details, legacy repositories, monorepos and troubleshooting.
 | Lines coverage | `coverage/lcov.info` | **blocks** when the percentage drops more than 0.1 point and more lines are uncovered than before |
 | Complexity | ESLint's `complexity` at 20, ignoring comments that switch it off | **blocks** when the total grows, or a file has more than it had |
 | Oversized files | over 400 lines or 40 KB | **blocks** when a file crosses the limit, or an oversized file grows |
-| Baseline | the one on the base branch | **blocks** when the pull request loosens or deletes it |
+| Baseline | the one on the base branch, and the code | **blocks** when the pull request loosens it, deletes it, or leaves it behind the code |
 | Focused tests | added `.only` | **blocks** |
-| `package-lock.json` | the lockfile on the base branch, offline | **blocks** when a package comes from a new host, or a download is not the package it is listed under |
+| `package-lock.json` | the lockfile on the base branch, offline | **blocks** when a package comes from a new host, or an entry is visibly not the package it is listed under ([what it cannot see](docs/manual.md#package-lockjson)) |
 | Patch coverage of the changed lines | lcov + `git diff` | warns below 80%, naming the lines; skipped under 20 coverable lines, like SonarQube |
 | Skipped and rewritten tests | `git diff` | warns on an added `.skip`, and when an existing test file loses lines or is deleted |
 | Type escapes | `any`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` in the changed files | warns when there are more than before |
 | Function length and parameters | ESLint's `max-lines-per-function` at 50 and `max-params` at 3 | warns when they grow |
 | Duplicated code | built-in detector calibrated on SonarQube (10 lines / 100 tokens) | warns when the pull request adds a copy, naming both places |
-| New files without tests, new dependencies | lcov, `package.json` | warns |
+| New files without tests, new dependencies, known ones that now come from another place | lcov, `package.json` | warns |
 
-Every row but the first can be switched between warning and blocking in
-`quality-gate.config.json`, and so can every number. Unknown keys are
-rejected so a typo cannot silently disable a check.
+Most rows can be switched between warning and blocking in
+`quality-gate.config.json`; lines coverage, and a baseline that is deleted or
+behind the code, always block. Every number can be changed there too. Unknown
+keys are rejected so a typo cannot silently disable a check.
 
 What it does not check, and says so in every report: whether the change does
 what was asked and nothing else, and whether it rebuilds something the
-repository already has. That is still the reviewer's job; the gate only makes
+repository already has. Nor can it see a test that was emptied by an early
+`return`, or a commit swapped inside a git dependency. That is still the reviewer's job; the gate only makes
 sure the rest of the review is not spent on what a script can find.
 
 ## The pipeline
@@ -183,7 +190,7 @@ second job that runs none of it.
 
 ## Design choices
 
-- **Nothing to install.** The gate is fifteen small TypeScript files that Node
+- **Nothing to install.** The gate is sixteen small TypeScript files that Node
   22.18+ runs directly (Bun too). No build step, no runtime dependency.
 - **Reads standard reports.** lcov for coverage and ESLint's JSON for
   violations, so any test runner and any ESLint setup works.
@@ -208,7 +215,9 @@ test/                     unit tests (node:test), the bypass tests and the end-t
 ```
 
 `test/bypass.test.mts` holds the attempts to pass without improving anything,
-each one as a pull request that has to fail or, in one case, be called out.
+each one as a pull request that has to fail or be called out, and
+`test/sequence.test.mts` checks that one pull request does not make the next
+one fail.
 Found another one? That file is the place to add it.
 
 The repository runs the gate on itself: `quality-gate.config.json` and

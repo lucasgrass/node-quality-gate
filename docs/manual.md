@@ -46,7 +46,7 @@ regression](#what-counts-as-a-regression) has the full list.
 - A finding **blocks** (it is a regression, the exit code is 1) or **warns**
   (it is listed). Each check has a setting for that.
 - Improvements never fail the gate; they are listed so you can lock them in by
-  updating the baseline. The baseline lives in your repository, so every
+  updating the baseline. Code that moves does ask for that update. The baseline lives in your repository, so every
   change to the bar is visible in a pull request diff.
 - The source files are the ones git knows (tracked, or untracked and not
   ignored) with a JavaScript or TypeScript extension, plus any other file
@@ -77,7 +77,7 @@ From the `template/` folder of this repository into the root of your project:
 
 | From `template/` | To your project | Purpose |
 |---|---|---|
-| `scripts/quality-gate/` | `scripts/quality-gate/` | the gate (15 small files, no dependencies) |
+| `scripts/quality-gate/` | `scripts/quality-gate/` | the gate (16 small files, no dependencies) |
 | `quality-gate.config.json` | `quality-gate.config.json` | limits and tolerances; every key is optional |
 | `.github/workflows/quality-gate.<pm>.yml` | `.github/workflows/quality-gate.yml` | pick `npm`, `pnpm`, `yarn` or `bun` |
 | `.github/dependabot.yml` | `.github/dependabot.yml` | keeps the pinned actions current (merge with yours if you have one) |
@@ -86,11 +86,19 @@ One-liner alternatives: clone this repository and `cp -R`, or
 `npx degit lucasgrass/node-quality-gate/template /tmp/qg && cp -R /tmp/qg/. .`
 (then delete the workflows you do not use).
 
+Leave the gate out of your type check. It is written for its own compiler
+settings and needs `@types/node`; with the `tsconfig.json` of `tsc --init` or
+of a framework it does not compile. If your `include` covers `scripts/`, or
+there is none, add:
+
+```jsonc
+// tsconfig.json; "exclude" replaces the default, so name node_modules too
+"exclude": ["node_modules", "scripts/quality-gate"]
+```
+
 If your ESLint picks up `scripts/`, that is fine: the files are strict
-TypeScript with no `any`. So is `tsc`, if your `tsconfig.json` sets
-`allowImportingTsExtensions` (the files import each other as `.mts`);
-otherwise exclude `scripts/quality-gate` there. The gate always excludes
-itself from its own measurements.
+TypeScript with no `any`. The gate always excludes itself from its own
+measurements.
 
 ### 2. Add the scripts the workflow calls
 
@@ -123,6 +131,8 @@ config). Per runner:
 ### 3. Check the environment
 
 ```sh
+npm run lint
+npm run test:coverage
 node scripts/quality-gate/cli.mts doctor
 ```
 
@@ -133,8 +143,6 @@ marked `FAIL`.
 ### 4. Write the first baseline and commit it
 
 ```sh
-npm run lint
-npm run test:coverage
 node scripts/quality-gate/cli.mts baseline
 git add quality-gate.baseline.json
 ```
@@ -195,8 +203,9 @@ Compared with the baseline:
 | Quality rules | the total of a rule grows, or a file the baseline knows has more of it | blocks for `complexity`; warns for `max-lines-per-function` and `max-params` | `eslint.warnOnly` |
 | File size | a file crosses `size.maxLines` or `size.maxBytes`, or one already over them grows | blocks | `size.mode` |
 | Duplicated fragments | there are more than before, and one of them is on lines the change adds | warns | `duplication.mode` |
-| Baseline loosened | the baseline in the change records something worse than the one on the base branch, or more than the code needs | blocks | `baseline.loosening` | `"block"` | What `check` does when the change's baseline is looser than the base branch's: `"block"` fails, `"warn"` lists each loosened value under Warnings |
-| Baseline removed, or not describing the change's code and config | | blocks | |
+| Baseline loosened | the baseline in the change records something worse than the one on the base branch, or more than the code needs | blocks | `baseline.loosening` |
+| Baseline behind the code | the change leaves something unrecorded that a later pull request would be blamed for; see [The baseline file](#the-baseline-file) | blocks | |
+| Baseline removed | | blocks | |
 
 Read from the diff:
 
@@ -204,32 +213,34 @@ Read from the diff:
 |---|---|---|---|
 | Patch coverage | below `patchCoverage.threshold`; skipped under `minLines` coverable lines | warns | `patchCoverage.mode` |
 | New files without tests | a source file the change creates is in the coverage report with no line hit | warns | `untestedFiles.mode` |
-| New dependencies | a new name in one of `newDependencies.sections` | warns | `newDependencies.mode` |
+| New dependencies | a new name in one of `newDependencies.sections`, or a known one that now comes from another place | warns | `newDependencies.mode` |
 | Focused tests | an added `.only` | blocks | `tests.only` |
 | Skipped tests | an added `.skip`, `.todo`, `xit`, `{ skip: true }`... | warns | `tests.skipped` |
 | Existing tests | a test file lost or rewrote lines, or was deleted | warns | `tests.changed` |
 | Type escapes | more `any` and `@ts-*` comments in the changed files than before | warns | `typeEscapes.mode` |
-| `package-lock.json` | a new host, or a download that is not the package it is listed under | blocks | `lockfile.mode` |
+| `package-lock.json` | a new host, an entry that is not the package it is listed under, or a new checksum for the same download | blocks | `lockfile.mode` |
 | Unmeasured files | a changed source file is missing from the coverage report while files next to it are covered | warns | |
 | Unlinted files | ESLint skipped a source file the change touches or the baseline knows | warns | |
 
 Every message names the file and lines, and what a correct fix does:
 
 ```
-complexity (limit 20) violations went from 0 to 1: src/api.ts:37 (0 -> 1). Split the function or remove branches until every piece is within the limit
+complexity (limit 20) violations went from 0 to 1: `src/api.ts:37` (0 -> 1). Split the function or remove branches until every piece is within the limit
 ```
 
 Three rules keep the comparison fair:
 
 - **Deleting tested code is not a regression.** It lowers the percentage, but
-  leaves no more untested lines than there were.
+  leaves no more untested lines than there were. The lower percentage has to
+  be recorded, and `baseline` does that without a flag.
 - **A file the change does not touch is not its problem.** When its numbers
   differ from the baseline, the measurement changed or an earlier change went
-  unrecorded; either way the author of this change is not asked to fix it. A
-  run on the base branch itself compares everything.
-- **Moving code is free.** A renamed file keeps its record under the new name,
-  and a new file counts only through the total of each rule, so splitting a
-  file with violations in two does not fail the gate.
+  unrecorded; the author of this change is told so in a warning and not asked
+  to fix it. A run on the base branch itself compares everything.
+- **Moving code is not a regression.** A renamed file is compared with its
+  record under the old name, and a new file counts only through the total of
+  each rule. What moved has to be recorded in its new place: run `baseline`,
+  again without a flag.
 
 ## Configuration reference
 
@@ -260,7 +271,10 @@ request](#whose-rules-judge-a-pull-request).
     "only": "block",
     "skipped": "warn",
     "changed": "warn",
-    "files": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/__snapshots__/**", "**/test/**", "**/tests/**"]
+    "files": [
+      "**/*.test.*", "**/*.spec.*", "**/*.cy.*", "**/*-test.*", "**/*_test.*", "**/test-*.*", "**/test.*",
+      "**/__tests__/**", "**/__snapshots__/**", "**/test/**", "**/tests/**"
+    ]
   },
   "typeEscapes": { "enabled": true, "mode": "warn" },
   "lockfile": { "enabled": true, "mode": "block" },
@@ -295,7 +309,7 @@ request](#whose-rules-judge-a-pull-request).
 | `tests.only` | `"block"` | Mode for an added `.only` |
 | `tests.skipped` | `"warn"` | Mode for an added `.skip`, `.todo` and the like |
 | `tests.changed` | `"warn"` | Mode for existing test files that lost lines or were deleted |
-| `tests.files` | test, spec and snapshot globs | Which files are tests |
+| `tests.files` | the names Vitest, Jest, Cypress and `node --test` look for, and snapshots | Which files are tests |
 | `typeEscapes.enabled` / `.mode` | `true` / `"warn"` | Compare `any` and `@ts-*` comments in the changed files with the base branch |
 | `lockfile.enabled` / `.mode` | `true` / `"block"` | Check the entries the change adds to `package-lock.json` |
 | `eslint.command` | `"npx eslint"` | How to start ESLint; `pnpm exec eslint`, `yarn eslint`, `bunx eslint` |
@@ -307,8 +321,8 @@ request](#whose-rules-judge-a-pull-request).
 | `duplication.mode` | `"warn"` | `"block"` makes a new copy a regression |
 | `duplication.minLines` | `10` | Window size in normalized code lines (SonarQube uses 10) |
 | `duplication.minTokens` | `100` | Minimum tokens in a window for it to count (SonarQube uses 100) |
-| `baseline.loosening` | `"warn"` | What `check` does when the pull request's baseline is looser than the base branch's: `"warn"` lists each loosened value under Warnings, `"block"` makes them regressions |
-| `exclude` | tests, `.d.ts`, snapshots | Globs (`**`, `*`, `?`) of files ignored by the violation, size, duplication and type-escape checks. Coverage is whatever your runner reports |
+| `baseline.loosening` | `"block"` | What `check` does when the baseline in the change is looser than the one on the base branch: `"block"` fails, `"warn"` lists each loosened value under Warnings |
+| `exclude` | tests, `.d.ts`, snapshots | Globs (`**`, `*`, `?`) of files ignored by the violation, size, duplication and type-escape checks, and lockfiles that are fixtures. Coverage is whatever your runner reports |
 
 ## Whose rules judge a pull request
 
@@ -332,7 +346,9 @@ In practice:
   then move them. The exception is `coverage.lcov`: when the file is not where
   the base branch expects it, the path in the change is used.
 - **The first pull request** has no config or baseline on the base branch to
-  be judged by, so its own are used, and the report says so.
+  be judged by, so its own are used, and the report says so. The same happens
+  when a pull request moves the package to another folder. Either way the
+  report lists the workflows and configs that already existed and were edited.
 - **ESLint and compiler settings are not covered by this.** The gate runs with
   the `eslint.config.js` of the pull request. It passes its own rules on the
   command line, where the config cannot switch them off, ignores
@@ -365,7 +381,12 @@ When to update it:
 - **Your pull request improves a metric.** The report lists the improvements
   and the job prints a notice. Run `baseline` and commit the file in the same
   pull request; the bar moves up with the code.
-- **Your pull request changes what the config counts.** The gate asks for it.
+- **The gate asks for it**, because the code needs something the file does not
+  have: code over a limit moved to another file, covered code was deleted, the
+  gate's config or the ESLint config now counts something else, an upgrade of
+  ESLint counts differently, or a record got lost in a merge. `baseline`
+  writes it without `--allow-regression`. Left out, the base branch would fail
+  after the merge, or the next pull request to touch that file would.
 - **You need to loosen it on purpose** (a vendored file, a generated module).
   `baseline` refuses and lists what would get worse; rerun it with
   `--allow-regression` and say why in the pull request. The gate still fails,
@@ -373,7 +394,10 @@ When to update it:
   the required check. Prefer `exclude` for generated code.
 
 If a pull request does not update the baseline after improving things, nothing
-breaks; the next pull request simply has some slack.
+fails; the next pull request simply has some slack. One corner is worth
+knowing: when coverage improved without being recorded and a later pull request
+deletes covered code, the uncovered lines that arrived in between are counted
+as its own. If they are not, `--allow-regression` is the right answer there.
 
 **A pull request cannot lower its own bar.** Comparing with the base branch's
 baseline means the one in the pull request decides nothing about the pull
@@ -382,7 +406,10 @@ request itself. What it says is checked too:
 - a regression it records is reported as `Baseline loosened: ...`;
 - room it leaves that neither the base branch nor the code needs is reported
   the same way, so a file edited by hand does not prepare the next change;
-- deleting it fails.
+- deleting it, or leaving it behind the code, fails.
+
+Put the other way round, every number in it lies between what the code has and
+what the base branch recorded, or is what the code has.
 
 `"baseline": { "loosening": "warn" }` turns the first two into warnings. That
 suits a team where everybody may approve an exception; it does not suit one
@@ -392,12 +419,13 @@ one command away.
 **A drop inside the tolerance does not move the bar.** `baseline` keeps the
 previous percentage when coverage got worse by less than the tolerance, so
 rewriting the file on every pull request cannot walk coverage down 0.1 point
-at a time. `--allow-regression` records the measured value as it is.
+at a time. Writing the lower value by hand counts as loosening.
 
 **Merge conflicts.** Two pull requests that change numbers of the same file
 conflict in the baseline. Merge the base branch, resolve by running `baseline`
 again and commit the result; the file is generated, never merge it by hand.
-`baseline` does not mind the conflict markers.
+`baseline` does not mind the conflict markers. A record lost in the merge is
+noticed, and asked for.
 
 ## The workflow, step by step
 
@@ -410,7 +438,7 @@ The four workflows in `template/.github/workflows/` have the same shape:
 5. **Tests with coverage**, writing `coverage/lcov.info`.
 6. **Quality gate**: `check`. Writes the reports, the job summary and the annotations.
 7. **Artifacts**: `coverage/` and `reports/` (the Markdown and JSON reports plus the raw ESLint JSON), uploaded even on failure.
-8. **Sticky pull request comment**, in a second job, via `actions/github-script`: one comment per pull request, updated in place (it is found by the hidden `<!-- node-quality-gate -->` marker). Runs even when the gate failed, and says so when there is no report. Skipped on pull requests from forks, where the token is read-only; the job summary still shows everything.
+8. **Sticky pull request comment**, in a second job, via `actions/github-script`: one comment per pull request, updated in place (it is found by the hidden `<!-- node-quality-gate -->` marker). Runs even when the gate failed; when there is no report it says how the job ended. The first job starts by deleting `reports/`, so a report somebody committed is never posted as the one of this run. Skipped on pull requests from forks, where the token is read-only; the job summary still shows everything.
 
 Hygiene baked in: every action is pinned to a full commit SHA with the version
 in a comment (Dependabot keeps them current), `concurrency` cancels superseded
@@ -488,10 +516,12 @@ the cheapest line of a pull request to add: one entry in `package.json`. It
 is also where coding agents go wrong in a specific way, by installing a
 package for something the standard library does, or one whose name is
 slightly off. The gate compares `package.json` in the pull request with the
-one at the merge base and lists every name that is new:
+one at the merge base and lists every name that is new, and every known name
+that now stands for another package, repository, URL or folder:
 
 ```
-2 new dependencies in package.json: left-pad@^1.3.0 (dependencies), react@>=18 (peerDependencies). Confirm each one is needed and is the package you meant
+2 new dependencies in `package.json`: `left-pad@^1.3.0` (dependencies), `react@>=18` (peerDependencies). Confirm each one is needed and is the package you meant
+1 dependency in `package.json` now comes from another place: `express@npm:other@^1.0.0` (dependencies, was `^5.0.0`). Confirm it is the package you meant
 ```
 
 - Watched sections: `dependencies`, `optionalDependencies` and
@@ -503,7 +533,8 @@ one at the merge base and lists every name that is new:
 - The `package.json` read is the one in the folder where the gate runs. A
   package that is new in the pull request has nothing to be compared with and
   is skipped.
-- The list is also in `reports/quality-gate.json`, under `newDependencies`.
+- The list is also in `reports/quality-gate.json`, under `newDependencies`;
+  `was` is the earlier version of a known name and `null` for a new one.
 
 It is a warning by default: the reviewer sees it in the pull request comment
 and decides. `"newDependencies": { "mode": "block" }` makes it a regression,
@@ -518,23 +549,41 @@ part of a diff, so an edited entry is a quiet way to bring in other code. The
 gate reads the entries the change adds or edits, offline, and reports:
 
 - **A host the package did not come from before.** For a package that is new,
-  a host the lockfile on the base branch did not use for anything.
-- **A download that is not the package it is listed under:** an entry
-  `node_modules/express` whose address is that of another package, or that
-  says it is an alias nobody asked for.
+  a registry the lockfile on the base branch did not use for anything. A site
+  that only served a git dependency or a tarball does not count as one.
+- **An entry that is not the package it is listed under:** a
+  `node_modules/express` whose address is that of another package or another
+  version, that is an alias nobody asked for, or that links to a folder which
+  is not that package.
+- **Another checksum for the same download.**
 
-Aliases (`npm:other@1`), scoped packages, git, URL and `file:` dependencies,
-workspaces, links, bundled packages and `overrides` are understood. Moving to
+What was asked for is read from the `package.json` files in the repository (the
+root, its workspaces and `overrides`), never from the copy the lockfile keeps
+of them. Aliases (`npm:other@1`), scoped packages, git, URL and `file:`
+dependencies, workspaces, links and bundled packages are understood. Moving to
 a private registry changes the host of every entry and is reported once, with
 the packages; that pull request needs an approval, or `"lockfile": { "mode":
 "warn" }` merged before it.
 
-What it does not do: it asks no registry, so it cannot tell whether a package
-is good, only whether the lockfile is consistent. `npm audit signatures`
-(commented out in the npm workflow) verifies the downloads themselves. Only
-`package-lock.json` and `npm-shrinkwrap.json` with a `packages` section (npm 7
-and newer) are read. `pnpm-lock.yaml`, `yarn.lock` and `bun.lock` are **not
-covered**.
+It asks no registry, so it can tell whether the lockfile is consistent and not
+whether it is true. It cannot see:
+
+- **what a new package asks for.** Packages ask for aliases and git
+  repositories of their own, and what the lockfile says about a package that
+  was not in it before has to be believed. For one that was, the list on the
+  base branch is used;
+- **which commit of a git dependency is installed**, as long as the repository
+  is the one `package.json` names;
+- **a checksum that is wrong from the start, or was removed.** npm checks the
+  first and does not mind the second. `.npmrc`, which says where packages come
+  from, is listed at the top of the report when it changes;
+- **the hosts in the first lockfile** of a repository or folder.
+
+`npm audit signatures` (commented out in the npm workflow) verifies the
+downloads themselves. Only `package-lock.json` and `npm-shrinkwrap.json` with a
+`packages` section (npm 7 and newer) are read, and one that goes back to the
+old format is reported. `pnpm-lock.yaml`, `yarn.lock` and `bun.lock` are **not
+covered**. A lockfile that is a test fixture can go into `exclude`.
 
 ## Tests
 
@@ -549,12 +598,18 @@ test, and only the diff shows which. The gate looks at the test files
   `t.skip()` or `{ skip: true }` warns, with the lines.
 - **Existing tests.** A test file that lost or rewrote lines, was deleted, or
   was renamed to something that is not a test, warns with the number of lines.
-  Adding cases, comments, imports or indentation does not. There is nothing
+  Commenting a test out loses its lines. Adding cases, comments, imports or
+  indentation does not. There is nothing
   wrong with changing a test when the behaviour changed; the warning tells the
   reviewer that this one is not independent evidence.
 
 Only what the change adds counts, so a repository full of skipped tests has
 nothing to clean up first.
+
+The files are read as text and not parsed, so a test that is still there and no
+longer does anything goes unnoticed: a `return;` at the top, an `if (false)`
+around the body, a weaker assertion in a new helper. A drop in coverage may
+give it away; a reviewer will.
 
 ## Type escapes
 
@@ -580,11 +635,12 @@ coverage report. No script inside the repository can prevent that. Two things
 help:
 
 - **The report says so.** When a change touches a workflow, `CODEOWNERS`, the
-  gate, its config, an ESLint, `tsconfig` or test-runner config, or a `lint`,
-  `test` or `typecheck` script in `package.json`, the first thing in the
-  report is "This pull request changes how it is checked", with the list. It
-  is written by the gate of that pull request, so it catches the ordinary
-  case, not somebody determined.
+  gate, its config, an ESLint, `tsconfig` or test-runner config, `.npmrc`, or a
+  `lint`, `test` or `typecheck` script in `package.json`, the first thing in
+  the report is "This pull request changes how it is checked", with the list.
+  It goes by file name: a file of yours that `eslint.config.js` imports is not
+  recognised. And it is written by the gate of that pull request, so it catches
+  the ordinary case, not somebody determined.
 - **A required review stops it.** Put those files in `CODEOWNERS` and turn on
   "Require review from Code Owners" in the branch protection:
 
@@ -612,9 +668,8 @@ parameters SonarQube uses for JavaScript and TypeScript:
 
 1. Each file is normalized line by line: comments, blank lines, `import`/
    `require` lines and lines made only of punctuation (`}`, `]);`) are
-   dropped; whitespace is collapsed; the contents of string and template
-   literals are replaced by a placeholder; identical consecutive lines are
-   collapsed.
+   dropped; whitespace is collapsed; strings, templates and regular expressions
+   are replaced by a placeholder; identical consecutive lines are collapsed.
 2. Every window of `minLines` (10) consecutive normalized lines that contains
    at least `minTokens` (100) tokens is hashed.
 3. A hash that occurs in two places is a clone. Overlapping and adjacent clone
@@ -675,8 +730,10 @@ stay as a second opinion or be ignored.
   registry signatures and provenance attestations of the installed packages.
 - **pnpm**: `pnpm/action-setup` reads the version from `packageManager` in
   `package.json`; add `with: version: 10` if you do not pin one.
-- **Yarn 2+** needs Corepack; the workflow enables it. Node 25+ no longer
-  bundles Corepack, add `npm i -g corepack` before `corepack enable` there.
+- **Yarn 2+** needs Corepack. The workflow enables it before `setup-node`,
+  because that action asks Yarn for its cache folder, and the Node that comes
+  with GitHub's runners has it. On a runner whose own Node is 25 or newer, add
+  `npm i -g corepack` before `corepack enable`.
 - **Yarn 1 (classic)**: `yarn audit --level` filters the output but the exit
   code is always a bitmask of every severity found (1 info, 2 low, 4 moderate,
   8 high, 16 critical). Use `yarn audit || [ $(( $? & 16 )) -eq 0 ]` to fail
@@ -687,7 +744,8 @@ stay as a second opinion or be ignored.
 
 ## Adopting in a legacy repository
 
-1. Copy the files and run `doctor`; fix the environment, not the code.
+1. Copy the files, run the tests with coverage and then `doctor`; fix the
+   environment, not the code.
 2. Run `baseline`. It records today's numbers, however bad: 7% coverage and
    483 violations are a valid starting point (that is where the original
    pipeline started).
@@ -705,8 +763,46 @@ stay as a second opinion or be ignored.
 This version measures one package at a time: the config, baseline and
 reports live in the folder where the command runs. Copy `scripts/quality-gate/`
 once at the root and run `node ../../scripts/quality-gate/cli.mts check` from
-each package (one job per package in the workflow, with `working-directory`).
-A single aggregated gate is on the roadmap.
+each package. A single aggregated gate is on the roadmap.
+
+In the workflow, use a pair of jobs per package. `working-directory` applies to
+`run` steps only, so everything else needs the path, and what the pairs share
+needs a name of its own. For `packages/api`:
+
+```yaml
+jobs:
+  api:
+    name: Quality gate (api)
+    defaults:
+      run:
+        working-directory: packages/api
+    steps:
+      # checkout, setup-node, install, audit, lint as in the template
+      - name: Typecheck
+        if: hashFiles('packages/api/tsconfig.json') != ''
+        run: npx --no-install tsc --noEmit
+      # tests with coverage, then:
+      - name: Quality gate
+        run: node ../../scripts/quality-gate/cli.mts check
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@... # as in the template
+        with:
+          name: quality-gate-api
+          path: |
+            packages/api/coverage/
+            packages/api/reports/
+          if-no-files-found: ignore
+
+  comment-api:
+    needs: api
+    # As in the template, with: RESULT from needs.api.result, the artifact
+    # quality-gate-api, and a marker of its own, '<!-- node-quality-gate api -->'.
+    # Two jobs with the same marker overwrite each other's comment.
+```
+
+The path of the report in the comment job stays `artifact/reports/quality-gate.md`:
+the artifact starts at the folder its paths have in common.
 
 Source files, tests and dependencies are read inside that folder. Changes to
 how the pull request is checked (workflows, `CODEOWNERS`, configs) and
@@ -746,8 +842,8 @@ The command needs network access to `api.github.com` and
 
 New config keys always have a default and retired ones are ignored with a note,
 so an old `quality-gate.config.json` keeps working. The baseline of 0.1 and 0.2
-is still read; run `baseline` in the pull request that upgrades, so that the
-new format is what the next one is compared with. The
+is still read, and the pull request that upgrades is asked to rewrite it with
+`baseline`. The
 [CHANGELOG](../CHANGELOG.md) says what else to look at.
 
 ## Troubleshooting
@@ -778,8 +874,18 @@ anything. Check the runner's coverage `include`.
 **I fixed the config in my pull request and nothing changed** — the config of
 the base branch judges it. Merge the config change first.
 
-**The baseline "does not describe this change"** — the config or the baseline
-was edited without running `baseline`. Run it and commit the file.
+**The baseline "does not describe the code of this change"** — the code needs a
+record the file does not have; the message names it. Run `baseline` and commit
+the file; it needs no flag. [The baseline file](#the-baseline-file) lists the
+reasons.
+
+**The baseline "is behind the code in files this change does not touch"** — an
+earlier pull request was merged without its record, or two that were fine on
+their own met on the base branch. It is a warning. Run `baseline` in a pull
+request of its own, which also turns the base branch green again.
+
+**`tsc` reports errors in `scripts/quality-gate/`** — exclude the folder in
+`tsconfig.json`; see [Installation](#installation).
 
 **`SyntaxError` or `Unknown file extension ".mts"`** — Node is older than
 22.18. Upgrade, or run `npx tsx scripts/quality-gate/cli.mts`.
